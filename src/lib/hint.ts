@@ -2,7 +2,7 @@ import { SWEEP_FIELD_RE } from '../schema';
 import { readGradient } from '../targets';
 import type { Analysis, BlockState, GradientTarget, JournalEntry, JournalMetrics } from '../types';
 
-/** Порог «заметного» шага метрики (методика v2: решения по Δ≥0.5). */
+/** Порог «заметного» шага метрики (методика v3: решения по Δ≥0.5). */
 const STEP = 0.5;
 
 /** Сколько последних записей журнала нужно для диагностики плато/движения ручки. */
@@ -42,7 +42,7 @@ function stopFamilyOfTarget(t: GradientTarget): string | null {
 /**
  * Журнальная форма правки α-стопов: «<family>.stops» или сам
  * «blur.underlay.gradient» (легаси-префиксы семейств) и «blur.layers.N» —
- * новая форма правок внутри blur-слоя (diffPaths режет на 3 сегмента).
+ * форма правок внутри blur-слоя (diffPaths режет на 3 сегмента).
  */
 const STOP_FAMILY_JOURNAL_RE =
     /^(?:base|mask|blur)\.gradient\.stops$|^blur\.underlay\.gradient$|^blur\.layers\.[01]$/;
@@ -78,24 +78,24 @@ function toSweepField(field: string, ctx: HintContext | undefined): string | nul
 }
 
 /**
- * «Движение к точке» (методика v2): подсказка следующего шага по фактам
- * анализа + журнала. Правила по приоритету:
+ * «Движение к точке» (методика v3, два блюра): подсказка следующего шага по
+ * фактам анализа + журнала. Правила по приоритету:
  *
  * 1. радиус на плато — последние ≥3 записи касались радиуса blur (журнальные
  *    маркеры: легаси-лист `blur.radius` или префикс правок blur-слоя
- *    `blur.layers.N` — точный лист `blur.layers.N.radius` в журнал не
- *    попадает, diffPaths режет пути тремя сегментами), во всех известны
- *    дельты zoneMatch (before/after) и ВСЕ < 0.5 → переход к форме маски
- *    (F3) или разбивке на два слоя; записи без метрик плато не доказывают;
+ *    `blur.layers.N`), во всех известны дельты zoneMatch и ВСЕ < 0.5 →
+ *    границы и радиусы берёт analysis.blurFit (F2), форму доводят точками
+ *    маски (F3); записи без метрик плато не доказывают;
  * 2. один числовой лист (валидный путь sweep) правится ≥3 записи и дельты
  *    ещё живые (хотя бы одна ≥0.5) → динамику выгоднее прогнать одной
  *    командой POST /api/sweep, чем руками; журнальные α-стопы приходят
- *    префиксом семейства (пути обрезаны до 3 сегментов) — конкретный
- *    stops[i].alpha резолвится по активному таргету редактора (ctx);
- *    маркеры blur-слоя точного листа не дают — совет нейтральный;
- * 3. verdict про кромки → альфа не поможет, геометрия/кадры (F1) или стоп;
- * 4. verdict про уровень → применить suggestedStops (F4);
- * 5. остатки все в blur-зоне → крутить радиус и форму маски;
+ *    префиксом семейства — конкретный stops[i].alpha резолвится по активному
+ *    таргету редактора (ctx); маркеры blur-слоя точного листа не дают —
+ *    совет нейтральный;
+ * 3. verdict про кромки → альфа не поможет, кадры или ось (F0/F1);
+ * 4. verdict про уровень → затемнение (F4) или suggestedStops;
+ * 5. остатки все в blur-зоне → сверить с blurFit (границы/радиусы) или
+ *    доставить резкий кадр, если подбора нет;
  * 6. дефолт — продолжать фазу по /api/methodology.
  *
  * Вердикт строится как «<классификация>: <совет> (топ-N: кромки X, …)» —
@@ -121,7 +121,7 @@ export function computeHint(
         if (withMetrics.length === PLATEAU_ENTRIES) {
             const deltas = withMetrics.map((e) => Math.abs(e.after.zoneMatch - e.before.zoneMatch));
             if (deltas.every((d) => d < STEP)) {
-                return 'Blur-ручка на плато (F2 exit) — переходи к форме маски (F3): предразогрев 0.1@35% → фронт 0.5→1; либо разбей на два слоя: ::before с меньшим радиусом выше, ::after с большим ниже';
+                return 'Радиус на плато — границы и радиусы двух блюров берёт analysis.blurFit (F2): примени подбор PUT-ом, форму доводи точками маски (F3)';
             }
         }
     }
@@ -160,13 +160,22 @@ export function computeHint(
 
     const head = analysis.verdict.split(' (топ-')[0];
     if (head.includes('кромк')) {
-        return 'Остатки кромочные — альфа не поможет; проверь blur.rect/кадры (F1) или стоп';
+        return 'Остатки кромочные — альфа не поможет; проверь совпадение кадров и ось затухания (F0/F1)';
     }
     if (head.includes('уровн')) {
-        return `Примени suggestedStops к ${analysis.target} (F4)`;
+        return `Остатки уровня — проверь затемнение (F4: mean-сдвиг base vs ref) или примени suggestedStops к ${analysis.target}`;
     }
     if (analysis.residuals.length > 0 && analysis.residuals.every((r) => r.kind === 'blur')) {
-        return 'Крути blur.radius и форму blur.mask';
+        const fit = analysis.blurFit ?? null;
+        if (fit !== null && fit.layers.length > 0) {
+            const second = fit.layers[1];
+            return `Остатки в blur-зоне — сверь с подбором: 1-й блюр с ${fit.layers[0].start}% (радиус ${fit.layers[0].radius}px)${
+                second !== undefined
+                    ? `, 2-й с ${second.start}% (радиус ${second.radius}px)`
+                    : ''
+            }; применяй PUT (F2), доводи точками маски (F3)`;
+        }
+        return 'Остатки в blur-зоне, а подбора нет: нужен резкий кадр в base.image и совпадение кадров (F0/F1)';
     }
     return 'Продолжай фазу; см. /api/methodology';
 }

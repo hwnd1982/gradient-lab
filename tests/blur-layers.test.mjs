@@ -1,10 +1,11 @@
 /**
  * Юнит-тесты слоёв backdrop-blur (до двух, blur.layers[]): миграция плоского
  * легаси-формата через zod-preprocess, границы схемы (3 слоя — ошибка),
- * экспорт CSS/Sass (1 слой — байт-в-байт как до слоёв, 2 слоя — оба
- * элемента в DOM-порядке), хелпер жёсткой кромки (src/lib/blurEdges.ts),
- * layer-aware таргеты (ключи blurMask:N/blurBg:N) и резолв журнальных
- * α-стопов blur-семьи в hint. Импорт TS — jiti (см. tests/run.mjs).
+ * стартовый пример стандарта «всегда два блюра», экспорт CSS/Sass (блюр —
+ * ::before/::after самого блока, затемнение — обёртка с двумя
+ * псевдоэлементами; фиксированный вывод), хелпер жёсткой кромки
+ * (src/lib/blurEdges.ts), layer-aware таргеты (ключи blurMask:N/blurBg:N) и
+ * резолв журнальных α-стопов blur-семьи в hint. Импорт TS — jiti (см. tests/run.mjs).
  */
 import { createJiti } from 'jiti';
 
@@ -104,7 +105,7 @@ const lin = (angle, stops) => ({ type: 'linear', angle, repeating: false, stops 
     const parsedNative = BlockStateSchema.safeParse(native);
     check(
         'схема: новый формат с layers валиден как есть',
-        parsedNative.success && parsedNative.data.blur.layers[0].radius === 24
+        parsedNative.success && parsedNative.data.blur.layers[0].radius === 6
     );
 
     // стейт-мусор: layers И плоские легаси-ключи вместе — preprocess не
@@ -128,7 +129,7 @@ const lin = (angle, stops) => ({ type: 'linear', angle, repeating: false, stops 
         'схема: layers + плоские легаси-ключи — канонично по layers, плоские отброшены',
         parsedMixed.blur.layers.length === 1 &&
             parsedMixed.blur.layers[0].id === mixLayer.id &&
-            parsedMixed.blur.layers[0].radius === 24 &&
+            parsedMixed.blur.layers[0].radius === 6 &&
             !('radius' in parsedMixed.blur) &&
             !('background' in parsedMixed.blur) &&
             !('mask' in parsedMixed.blur) &&
@@ -149,13 +150,33 @@ const lin = (angle, stops) => ({ type: 'linear', angle, repeating: false, stops 
         !BlockStateSchema.safeParse(three).success
     );
     const parsedDefault = BlockStateSchema.safeParse(defaultBlockState());
+    const std = parsedDefault.success ? parsedDefault.data.blur : null;
     check(
-        'схема: defaultBlockState валиден (чистый холст, layers=[])',
-        parsedDefault.success && parsedDefault.data.blur.layers.length === 0
+        'схема: defaultBlockState валиден — стандарт двух блюров (layers=2, без картинки)',
+        parsedDefault.success &&
+            std.enabled === true &&
+            std.layers.length === 2 &&
+            std.layers.every((l) => l.visible && l.mask !== null && l.gradient === null) &&
+            parsedDefault.data.base.kind !== 'image' &&
+            parsedDefault.data.base.image === null &&
+            parsedDefault.data.layers.length === 0
+    );
+    const lower = std?.layers?.[0];
+    const upper = std?.layers?.[1];
+    const zones = (mask) => mask.stops.map((s) => [s.pos, s.alpha]);
+    check(
+        'схема: нижний ::before — 6px, зоны 40/55/70; верхний ::after — 20px, зоны 55/70/85; обе на всю область',
+        zones(lower.mask).join('|') === '0,0|40,0|55,0.5|70,1|100,1' &&
+            zones(upper.mask).join('|') === '0,0|55,0|70,0.5|85,1|100,1' &&
+            lower.mask.angle === 180 &&
+            lower.rect.w === 100 &&
+            lower.rect.h === 100 &&
+            upper.rect.w === 100 &&
+            upper.rect.h === 100
     );
 }
 
-// ── 3. cssgen: 1 слой — байт-в-байт как до слоёв (зафиксированный вывод) ──
+// ── 3. cssgen: один слой — ::before блока (зафиксированный вывод) ──
 const BASE_A_CSS = `.gradient-block {
     position: relative;
     width: 360px;
@@ -176,13 +197,15 @@ const BASE_A_CSS = `.gradient-block {
     background: rgba(0, 0, 0, 0.45);
 }
 
-/* blur-слой: ограниченная область + фон + блюр + маска на одном элементе */
-.gradient-block__blur {
+/* блюр — два псевдоэлемента самого блока: ::before нижний (малый радиус,
+   затухание начинается выше), ::after верхний (радиус больше, накладывается
+   на вторую половину затухания нижнего); контент карточки — position: relative;
+   z-index: 1, чтобы остаться над блюром */
+.gradient-block::before {
+    content: '';
     position: absolute;
-    left: 0%;
-    top: 0%;
-    width: 100%;
-    height: 100%;
+    inset: 0;
+    pointer-events: none;
     -webkit-backdrop-filter: blur(20px);
     backdrop-filter: blur(20px);
     background: linear-gradient(0deg, rgba(16, 16, 16, 0.4) 0%, rgba(16, 16, 16, 0) 100%);
@@ -211,13 +234,15 @@ $blur-mask: linear-gradient(0deg, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 1) 60%, rgb
         height: 100%
         background: rgba(0, 0, 0, 0.45)
 
-    // blur-слой: ограниченная область + фон + блюр + маска на одном элементе
-    &__blur
+    // блюр — два псевдоэлемента самого блока: ::before нижний (малый радиус,
+    // затухание начинается выше), ::after верхний (радиус больше, накладывается
+    // на вторую половину затухания нижнего); контент карточки — position: relative;
+    // z-index: 1, чтобы остаться над блюром
+    &::before
+        content: ''
         position: absolute
-        left: 0%
-        top: 0%
-        width: 100%
-        height: 100%
+        inset: 0
+        pointer-events: none
         -webkit-backdrop-filter: blur(20px)
         backdrop-filter: blur(20px)
         background: $blur-bg
@@ -234,13 +259,18 @@ const BASE_B_CSS = `.gradient-block {
     background-color: #101010;
 }
 
-/* blur-слой: ограниченная область + фон + блюр + маска на одном элементе */
-.gradient-block__blur {
+/* блюр — два псевдоэлемента самого блока: ::before нижний (малый радиус,
+   затухание начинается выше), ::after верхний (радиус больше, накладывается
+   на вторую половину затухания нижнего); контент карточки — position: relative;
+   z-index: 1, чтобы остаться над блюром */
+.gradient-block::before {
+    content: '';
     position: absolute;
     left: 0%;
     top: 68.75%;
     width: 100%;
     height: 31.25%;
+    pointer-events: none;
     -webkit-backdrop-filter: blur(12.5px);
     backdrop-filter: blur(12.5px);
 }
@@ -255,13 +285,18 @@ const BASE_B_SASS = `
     isolation: isolate
     background-color: #101010
 
-    // blur-слой: ограниченная область + фон + блюр + маска на одном элементе
-    &__blur
+    // блюр — два псевдоэлемента самого блока: ::before нижний (малый радиус,
+    // затухание начинается выше), ::after верхний (радиус больше, накладывается
+    // на вторую половину затухания нижнего); контент карточки — position: relative;
+    // z-index: 1, чтобы остаться над блюром
+    &::before
+        content: ''
         position: absolute
         left: 0%
         top: 68.75%
         width: 100%
         height: 31.25%
+        pointer-events: none
         -webkit-backdrop-filter: blur(12.5px)
         backdrop-filter: blur(12.5px)
 `;
@@ -298,11 +333,11 @@ function singleLayerState() {
 {
     const a = singleLayerState();
     check(
-        'cssgen: 1 слой CSS — байт-в-байт как до слоёв (кейс A)',
+        'cssgen: 1 слой CSS — ::before блока: content, inset 0, блюр, заливка, маска (кейс A)',
         stateToCssText(a) === BASE_A_CSS
     );
     check(
-        'cssgen: 1 слой Sass — байт-в-байт как до слоёв (кейс A)',
+        'cssgen: 1 слой Sass — &::before блока (кейс A)',
         stateToSassText(a) === BASE_A_SASS
     );
 
@@ -344,11 +379,11 @@ function singleLayerState() {
             rect: { x: 0, y: 68.75, w: 100, h: 31.25 },
         },
     ];
-    check('cssgen: 1 слой CSS — кейс B (частичный rect)', stateToCssText(b) === BASE_B_CSS);
+    check('cssgen: 1 слой CSS — кейс B (частичный rect → 4 декларации)', stateToCssText(b) === BASE_B_CSS);
     check('cssgen: 1 слой Sass — кейс B (частичный rect)', stateToSassText(b) === BASE_B_SASS);
 }
 
-// ── 4. cssgen: 2 слоя — оба элемента, DOM-порядок, комментарий о паре ──
+// ── 4. cssgen: 2 слоя — ::before и ::after, порядок наложения, комментарий ──
 {
     const s = singleLayerState();
     s.blur.layers.push({
@@ -365,16 +400,18 @@ function singleLayerState() {
     });
     const css = stateToCssText(s);
     const sass = stateToSassText(s);
-    const blurPos = css.indexOf('.gradient-block__blur {');
-    const blur2Pos = css.indexOf('.gradient-block__blur-2 {');
-    check('cssgen: 2 слоя — оба класса в CSS', blurPos >= 0 && blur2Pos > blurPos);
+    const blurPos = css.indexOf('.gradient-block::before {');
+    const blur2Pos = css.indexOf('.gradient-block::after {');
+    check('cssgen: 2 слоя — ::before и ::after в CSS', blurPos >= 0 && blur2Pos > blurPos);
     check(
         'cssgen: слой 0 раньше слоя 1 (слой 1 поверх в DOM)',
         blurPos >= 0 && blur2Pos > blurPos && css.includes('top: 0%;') && css.includes('height: 40%;')
     );
     check(
-        'cssgen: комментарий о паре ::before/::after',
-        css.includes('пара ::before/::after или два div') && sass.includes('пара ::before/::after')
+        'cssgen: комментарий о двух псевдоэлементах блока и контенте над блюром',
+        css.includes('два псевдоэлемента самого блока') &&
+            css.includes('z-index: 1, чтобы остаться над блюром') &&
+            sass.includes('// блюр — два псевдоэлемента самого блока')
     );
     check(
         'cssgen: радиусы по слоям (20 и 50)',
@@ -388,7 +425,10 @@ function singleLayerState() {
             sass.includes('$blur-2-mask:') &&
             !sass.includes('$blur-2-bg:')
     );
-    check('sass: классы &__blur и &__blur-2', sass.includes('&__blur') && sass.includes('&__blur-2'));
+    check(
+        'sass: селекторы &::before и &::after',
+        sass.includes('\n    &::before\n') && sass.includes('\n    &::after\n')
+    );
     // невидимый слой не экспортируется
     const hidden = singleLayerState();
     hidden.blur.layers.push({
@@ -399,16 +439,75 @@ function singleLayerState() {
     const cssHidden = stateToCssText(hidden);
     check(
         'cssgen: невидимый слой не экспортируется',
-        cssHidden.includes('.gradient-block__blur {') && !cssHidden.includes('__blur-2')
+        cssHidden.includes('.gradient-block::before {') && !cssHidden.includes('.gradient-block::after {')
     );
-    // мастер-тумблер глушит секцию blur целиком — даже при видимых слоях;
-    // underlay выключен, чтобы не ловить подстроку в __blur-underlay
+    // мастер-тумблер глушит блюры целиком — даже при видимых слоях
     const masterOff = defaultBlockState();
     masterOff.blur.enabled = false;
-    masterOff.blur.layers = [defaultBlurLayer()];
+    masterOff.blur.underlay.enabled = false;
     check(
-        'cssgen: blur.enabled=false — секции __blur в CSS нет вовсе',
-        !stateToCssText(masterOff).includes('gradient-block__blur')
+        'cssgen: blur.enabled=false — псевдоэлементов блюра в CSS нет вовсе',
+        !stateToCssText(masterOff).includes('backdrop-filter')
+    );
+
+    // стартовый пример стандарта: два блюра всегда, 4 зоны сверху вниз
+    const std = stateToCssText(defaultBlockState());
+    check(
+        'cssgen: стартовый пример — ::before blur(6px) 40/55/70 и ::after blur(20px) 55/70/85',
+        std.includes('.gradient-block::before {') &&
+            std.includes('backdrop-filter: blur(6px);') &&
+            std.includes(
+                'rgba(0, 0, 0, 0) 0%, rgba(0, 0, 0, 0) 40%, rgba(0, 0, 0, 0.5) 55%, rgba(0, 0, 0, 1) 70%, rgba(0, 0, 0, 1) 100%'
+            ) &&
+            std.includes('.gradient-block::after {') &&
+            std.includes('backdrop-filter: blur(20px);') &&
+            std.includes(
+                'rgba(0, 0, 0, 0) 0%, rgba(0, 0, 0, 0) 55%, rgba(0, 0, 0, 0.5) 70%, rgba(0, 0, 0, 1) 85%, rgba(0, 0, 0, 1) 100%'
+            )
+    );
+}
+
+// ── 4а. cssgen: затемнение — обёртка с двумя псевдоэлементами ──
+{
+    const veilLayer = (alpha0, alpha100) => ({
+        id: uid(),
+        visible: true,
+        opacity: 1,
+        blend: 'normal',
+        gradient: lin(180, [
+            { id: uid(), pos: 0, color: '#101010', alpha: alpha0 },
+            { id: uid(), pos: 100, color: '#101010', alpha: alpha100 },
+        ]),
+        rect: { x: 0, y: 0, w: 100, h: 100 },
+    });
+    const v = defaultBlockState();
+    v.blur.enabled = false;
+    v.layers = [veilLayer(0, 0.2), veilLayer(0.1, 0.6)];
+    const css = stateToCssText(v);
+    const sass = stateToSassText(v);
+    const wrap = css.indexOf('.gradient-block__veil {');
+    const before = css.indexOf('.gradient-block__veil::before {');
+    const after = css.indexOf('.gradient-block__veil::after {');
+    check(
+        'cssgen: затемнение — обёртка __veil и её ::before/::after (по слою на псевдоэлемент)',
+        wrap >= 0 && before > wrap && after > before && !css.includes('__veil-2')
+    );
+    check(
+        'cssgen: __veil::before — слой 0 (0 → 0.2), ::after — слой 1 (0.1 → 0.6)',
+        css.slice(before, after).includes('rgba(16, 16, 16, 0) 0%, rgba(16, 16, 16, 0.2) 100%') &&
+            css.slice(after).includes('rgba(16, 16, 16, 0.1) 0%, rgba(16, 16, 16, 0.6) 100%')
+    );
+    check(
+        'sass: затемнение — &__veil с вложенными &::before/&::after',
+        sass.includes('    &__veil\n') && sass.includes('        &::before\n') && sass.includes('        &::after\n')
+    );
+    // легаси: 3+ слоя затемнения — вторая обёртка __veil-2
+    const legacy = defaultBlockState();
+    legacy.blur.enabled = false;
+    legacy.layers = [veilLayer(0, 0.2), veilLayer(0.1, 0.6), veilLayer(0, 0.3)];
+    check(
+        'cssgen: третий слой затемнения — вторая обёртка __veil-2::before',
+        stateToCssText(legacy).includes('.gradient-block__veil-2::before {')
     );
 }
 
@@ -565,7 +664,7 @@ function edgeState(rect, mask) {
 
     const s = defaultBlockState();
     s.blur.enabled = true;
-    s.blur.layers = [defaultBlurLayer(), defaultBlurLayer()];
+    s.blur.layers = [defaultBlurLayer(0), defaultBlurLayer(1)];
     s.blur.layers[1].gradient = lin(45, [
         { id: uid(), pos: 0, color: '#101010', alpha: 0.1 },
         { id: uid(), pos: 100, color: '#101010', alpha: 0 },
@@ -576,9 +675,12 @@ function edgeState(rect, mask) {
         readGradient(s, { kind: 'blurBg', layer: 1 }).stops[0].alpha === 0.1
     );
     check(
-        'targets: readGradient blurMask layer 1 — маска слоя 1',
+        'targets: readGradient blurMask layer 1 — маска слоя 1 (4 зоны: α0@0 … α1@100)',
         readGradient(s, { kind: 'blurMask', layer: 1 }) !== null &&
-            readGradient(s, { kind: 'blurMask', layer: 1 }).stops[0].alpha === 1
+            readGradient(s, { kind: 'blurMask', layer: 1 }).stops.length === 5 &&
+            readGradient(s, { kind: 'blurMask', layer: 1 }).stops[0].alpha === 0 &&
+            readGradient(s, { kind: 'blurMask', layer: 1 }).stops[4].alpha === 1 &&
+            readGradient(s, { kind: 'blurMask', layer: 1 }).stops[1].pos === 55
     );
     check(
         'targets: targetAxisRect blurBg layer 1 — rect слоя',
@@ -702,29 +804,25 @@ function edgeState(rect, mask) {
                 entry(['blur.layers.0'], 95.1, 95.2),
             ],
             ctx
-        ) === 'Крути blur.radius и форму blur.mask'
+        ) ===
+            'Остатки в blur-зоне, а подбора нет: нужен резкий кадр в base.image и совпадение кадров (F0/F1)'
     );
 
     // плато радиуса: журнальная форма blur.layers.0 + все дельты < 0.5
+    const plateau = computeHint(
+        analysis,
+        [
+            entry(['blur.layers.0'], 97.0, 97.2),
+            entry(['blur.layers.0'], 97.2, 97.3),
+            entry(['blur.layers.0'], 97.3, 97.1),
+        ],
+        ctx
+    );
     check(
-        'hint: плато по журналу blur.layers.0 — совет с разбивкой на два слоя',
-        computeHint(
-            analysis,
-            [
-                entry(['blur.layers.0'], 97.0, 97.2),
-                entry(['blur.layers.0'], 97.2, 97.3),
-                entry(['blur.layers.0'], 97.3, 97.1),
-            ],
-            ctx
-        ).startsWith('Blur-ручка на плато (F2 exit)') &&
-            computeHint(
-                analysis,
-                [
-                    entry(['blur.layers.0'], 97.0, 97.2),
-                    entry(['blur.layers.0'], 97.2, 97.3),
-                    entry(['blur.layers.0'], 97.3, 97.1),
-                ],
-                ctx
-            ).includes('разбей на два слоя')
+        'hint: плато по журналу blur.layers.0 — границы/радиусы берёт blurFit (F2), форма — точками маски (F3)',
+        plateau.startsWith('Радиус на плато') &&
+            plateau.includes('analysis.blurFit (F2)') &&
+            plateau.includes('точками маски (F3)'),
+        plateau
     );
 }

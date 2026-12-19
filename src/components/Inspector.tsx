@@ -1,16 +1,31 @@
-import { Fragment, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
 import { BASE_FITS, BLEND_MODES } from '../constants';
 import { defaultBlurLayer, defaultLinearGradient, uid } from '../schema';
 import { fmtNum, parseRgba, rgbaString } from '../lib/color';
 import { blurEdgeIssues } from '../lib/blurEdges';
+import { isFullRect } from '../lib/axis';
+import {
+    applyFadeZones,
+    fadeAngle,
+    fadeZonesFromMask,
+    setFade,
+    withZone,
+    type FadeZones,
+} from '../lib/blurFade';
+import { blurFitKey } from '../lib/blurFit';
 import { getImage } from '../lib/imageCache';
 import { fitBlockToAspect } from '../lib/validate';
-import { useLabStore } from '../store';
-import type { BaseSpec, StageSpec } from '../types';
-import { AnimSection } from './AnimSection';
+import { useLabStore, type InspectorTab } from '../store';
+import type {
+    BaseSpec,
+    BgLayer,
+    BlockState,
+    BlurFitLayer,
+    LinearGradient,
+    StageSpec,
+} from '../types';
 import { GradientEditor } from './GradientEditor';
-import { LayerList } from './LayerList';
 import { CompareSection } from './CompareSection';
 import { CollapsibleSection } from './ui/CollapsibleSection';
 import { ColorField } from './ui/ColorField';
@@ -42,10 +57,44 @@ function HintRow({ label, value }: { label: string; value: string }) {
     );
 }
 
+/** Строка «метка — значение» для панели подбора. */
+function StatRow({ label, value }: { label: string; value: string }) {
+    return (
+        <div className="flex items-baseline justify-between gap-2 font-mono text-[10px] leading-snug">
+            <span className="text-lab-muted">{label}</span>
+            <span className="text-lab-text">{value}</span>
+        </div>
+    );
+}
+
 /**
- * Пересчёт величин кропа в величины макета: pxcss = pct/100 · блок / scale;
+ * Роли двух blur-слоёв стандарта: нижний (::before) — малый радиус, затухание
+ * выше; верхний (::after) — радиус больше, накладывается на вторую половину
+ * затухания нижнего. max — потолок слайдера радиуса.
+ */
+const BLUR_ROLE = [
+    {
+        name: 'Нижний блюр',
+        pseudo: '::before',
+        max: 10,
+    },
+    {
+        name: 'Верхний блюр',
+        pseudo: '::after',
+        max: 40,
+    },
+] as const;
+
+/** Стандартные зоны затухания по роли слоя (те же, что в стартовом примере). */
+const DEFAULT_ZONES: FadeZones[] = [
+    { start: 40, mid: 55, end: 70 },
+    { start: 55, mid: 70, end: 85 },
+];
+
+/**
+ * Пересчёт величин кропа в величины макета: pxcss = px лабы / scale;
  * rem = pxcss / remBase; % макета = pxcss / designWidth · 100. Показывает
- * ключевые размеры blur/underlay live, агент считает сам по формуле из API.md.
+ * радиусы блюров live, агент считает сам по формуле из API.md.
  */
 function ExportRecalcPanel() {
     const state = useLabStore((s) => s.state);
@@ -56,8 +105,6 @@ function ExportRecalcPanel() {
     // чтобы хвосты не вылезали за панель при любых числах
     const chain = (pxcss: number): string =>
         `${fmtNum(pxcss, 1)}px · ${fmtNum(pxcss / ex.remBase, 1)}rem · ${fmtNum((pxcss / ex.designWidth) * 100, 1)}% макета`;
-    const fromPct = (pct: number, basePx: number): string =>
-        chain((pct / 100) * (basePx / ex.scale));
 
     return (
         <div className="flex flex-col gap-2 border-t border-lab-border pt-2.5">
@@ -95,309 +142,600 @@ function ExportRecalcPanel() {
                     }
                 />
             </div>
-            <div className="flex flex-col gap-1">
-                {state.blur.enabled &&
-                    state.blur.layers.map(
-                        (layer, i) =>
-                            layer.visible && (
-                                <Fragment key={layer.id}>
-                                    <HintRow
-                                        label={`блюр ${i + 1} лево ${fmtNum(layer.rect.x)}%`}
-                                        value={fromPct(layer.rect.x, state.w)}
-                                    />
-                                    <HintRow
-                                        label={`блюр ${i + 1} право ${fmtNum(layer.rect.x + layer.rect.w)}%`}
-                                        value={fromPct(layer.rect.x + layer.rect.w, state.w)}
-                                    />
-                                    <HintRow
-                                        label={`блюр ${i + 1} ширина ${fmtNum(layer.rect.w)}%`}
-                                        value={fromPct(layer.rect.w, state.w)}
-                                    />
-                                    <HintRow
-                                        label={`блюр ${i + 1} радиус ${fmtNum(layer.radius)}px`}
-                                        value={chain(layer.radius / ex.scale)}
-                                    />
-                                </Fragment>
-                            )
-                    )}
-                {state.blur.underlay.enabled && (
-                    <HintRow
-                        label={`underlay высота ${fmtNum(state.blur.underlay.rect.h)}%`}
-                        value={fromPct(state.blur.underlay.rect.h, state.h)}
-                    />
+            {state.blur.enabled &&
+                state.blur.layers.map(
+                    (layer, i) =>
+                        layer.visible && (
+                            <HintRow
+                                key={layer.id}
+                                label={`блюр ${i + 1} радиус ${fmtNum(layer.radius)}px`}
+                                value={chain(layer.radius / ex.scale)}
+                            />
+                        )
                 )}
-            </div>
             <p className="text-[10px] leading-relaxed text-lab-muted">
-                px макета = % кропа / 100 × ширина блока / scale; rem = px / remBase
+                px макета = px лаборатории / scale; rem = px / remBase
             </p>
         </div>
     );
 }
 
+const LINEARITY_TEXT: Record<BlurFitLayer['linearity'], string> = {
+    linear: 'линейно',
+    'ease-in': 'медленный старт',
+    'ease-out': 'быстрый старт',
+};
+
 /**
- * Карточка blur-слоя (до двух на блок): видимость, радиус, rect-область,
- * маска растворения (blurMask layer N) и заливка (blurBg layer N).
- * Слой 0 — «::before», слой 1 — «::after» (пара псевдо или два div — на
- * усмотрение вёрстки); инлайн-бейдж — жёсткая кромка (маска не доведена до
- * α≈0 у внутренней границы rect).
+ * Подбор двух блюров по референсу (analysis.blurFit): сначала верхняя граница
+ * 1-го блюра, ниже — 2-го, затем линейность затухания и разница радиусов.
+ * «Применить подбор» записывает радиусы и 4 зоны обоим слоям.
  */
-function BlurLayerCard({ index }: { index: number }) {
+function BlurFitPanel() {
     const state = useLabStore((s) => s.state);
-    const activeTarget = useLabStore((s) => s.activeTarget);
+    const stored = useLabStore((s) => s.blurFit);
     const update = useLabStore((s) => s.update);
-    const pushHistory = useLabStore((s) => s.pushHistory);
-    const setActiveTarget = useLabStore((s) => s.setActiveTarget);
-    const layer = state.blur.layers[index];
-    if (layer === undefined) return null;
-    const pseudo = index === 0 ? '::before' : '::after';
+    const hasRef = state.compare.refImage !== null;
+    const fit = stored?.fit ?? null;
+    // после смены резкого кадра, референса или оси подбор пересчитывается
+    const computing = hasRef && (stored === null || stored.key !== blurFitKey(state));
 
-    // заливка-цвет хранится rgba-строкой — разбираем для ColorField/слайдера
-    const bgParsed = layer.background
-        ? (parseRgba(layer.background) ?? { hex: '#000000', alpha: 0.2 })
-        : null;
-    const setLayerBackground = (hex: string, alpha: number, transient: boolean) => {
-        update(
-            (d) => {
-                const l = d.blur.layers[index];
-                if (l) l.background = rgbaString(hex, alpha);
-            },
-            { transient }
-        );
-    };
-
-    // жёсткая кромка: rect зажат внутри блока, а маска у кромки не в α0
-    const edgeIssue = blurEdgeIssues(state).find((issue) => issue.layer === index) ?? null;
-
-    const removeLayer = () => {
+    const apply = () => {
+        if (fit === null) return;
         update((d) => {
-            d.blur.layers.splice(index, 1);
-            // удалили последний — глушим мастер-тумблер (секция схлопывается)
-            if (d.blur.layers.length === 0) d.blur.enabled = false;
-        });
-        // таргет удалённого слоя уводим на нейтральный, таргет слоя выше —
-        // сдвигаем вниз (индексы слоёв после splice сместились)
-        if (activeTarget.kind === 'blurMask' || activeTarget.kind === 'blurBg') {
-            if (activeTarget.layer === index) {
-                setActiveTarget({ kind: 'layer', index: 0 });
-            } else if (activeTarget.layer > index) {
-                setActiveTarget({ kind: activeTarget.kind, layer: activeTarget.layer - 1 });
+            d.blur.enabled = true;
+            // один блюр крупнее нижнего — это верхний (::after); нижний выключается
+            const upperOnly = fit.layers.length === 1 && fit.layers[0].radius > BLUR_ROLE[0].max;
+            if (upperOnly) {
+                const lower = d.blur.layers[0] ?? (d.blur.layers[0] = defaultBlurLayer(0));
+                lower.visible = false;
             }
-        }
+            fit.layers.forEach((f, i) => {
+                // блюров всегда два: недостающие слои создаются по ролям
+                const index = upperOnly ? 1 : i;
+                const layer = d.blur.layers[index] ?? (d.blur.layers[index] = defaultBlurLayer(index));
+                layer.visible = true;
+                layer.radius = f.radius;
+                layer.rect = { x: 0, y: 0, w: 100, h: 100 };
+                setFade(layer, f, fit.angle);
+            });
+        });
     };
 
     return (
         <div className="flex flex-col gap-2.5 rounded-lg border border-lab-border bg-lab-panel2/60 p-2.5">
-            <div className="flex items-center gap-2">
-                <span className="text-[11px] leading-none text-lab-text">
-                    Слой {index + 1} — {pseudo}
-                </span>
-                <div className="ml-auto flex items-center gap-2">
-                    <Toggle
-                        label="Видим"
-                        checked={layer.visible}
-                        onChange={(v) =>
-                            update((d) => {
-                                const l = d.blur.layers[index];
-                                if (l) l.visible = v;
-                            })
+            <span className="text-[11px] font-medium tracking-wide text-lab-muted uppercase">
+                Подбор по макету
+            </span>
+            {!hasRef ? (
+                <p className="text-[10px] leading-relaxed text-lab-muted">
+                    Загрузите скриншот макета во вкладке «Макет» — анализ найдёт границы обоих
+                    блюров, линейность затухания и радиусы
+                </p>
+            ) : computing ? (
+                <p className="text-[10px] leading-relaxed text-lab-muted">
+                    Считаю… референс сравнивается с резким кадром блока
+                </p>
+            ) : fit === null ? (
+                <p className="text-[10px] leading-relaxed text-lab-muted">
+                    Блюр в референсе не найден: нужна резкая картинка в блоке (та же, что в макете),
+                    совпадение кадров и ось затухания (угол маски нижнего блюра)
+                </p>
+            ) : (
+                <>
+                    {fit.layers.map((l, i) => (
+                        <div key={i} className="flex flex-col gap-1">
+                            <span className="text-[10px] leading-none text-lab-text">
+                                {i + 1}-й блюр
+                                {fit.layers.length === 1 && l.radius > BLUR_ROLE[0].max
+                                    ? ' (верхний, ::after)'
+                                    : i === 0
+                                      ? ' (нижний, ::before)'
+                                      : ' (верхний, ::after)'}
+                            </span>
+                            <StatRow
+                                label="граница · половина · полный"
+                                value={`${l.start}% · ${l.mid}% · ${l.end}%`}
+                            />
+                            <StatRow label="затухание" value={LINEARITY_TEXT[l.linearity]} />
+                            <StatRow label="радиус" value={`${l.radius}px`} />
+                        </div>
+                    ))}
+                    <StatRow
+                        label="радиусы"
+                        value={
+                            fit.radiusRatio !== null
+                                ? `различаются в ${fit.radiusRatio}×`
+                                : 'второй блюр не найден'
                         }
                     />
+                    <StatRow label="точность" value={`${Math.round(fit.confidence * 100)}%`} />
                     <button
                         type="button"
-                        title={`Удалить слой ${index + 1}`}
-                        className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-lab-border bg-lab-panel2 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text"
-                        onClick={removeLayer}
+                        title="Записать радиусы и 4 зоны обоим блюрам; на холсте появятся их точки"
+                        className="cursor-pointer rounded-md border border-transparent bg-lab-accent px-2.5 py-1.5 text-xs text-white hover:border-lab-accent"
+                        onClick={apply}
                     >
-                        ×
+                        Применить подбор
                     </button>
-                </div>
-            </div>
-            {edgeIssue !== null && (
-                <p
-                    className="rounded border border-amber-500/50 bg-amber-500/10 px-2 py-1.5 text-[10px] leading-relaxed text-amber-400"
-                    title="rect слоя зажат внутри блока, а маска у его кромки не растворяется — видна резкая граница backdrop-filter"
-                >
-                    Жёсткая кромка у {edgeIssue.edges.join(' и ')} границы rect (α маски{' '}
-                    {fmtNum(edgeIssue.maxAlpha, 2)} у кромки) — вытяни стоп до α0 за кромку, позиции
-                    стопов могут быть вне 0–100%
-                </p>
+                </>
             )}
-            <NumberField
-                label="Радиус, px"
-                value={layer.radius}
-                min={0}
-                max={200}
-                onChange={(v) =>
-                    update((d) => {
-                        const l = d.blur.layers[index];
-                        if (l) l.radius = v;
-                    })
-                }
-            />
-            <div className="grid grid-cols-2 gap-2">
-                <NumberField
-                    label="Область X, %"
-                    value={layer.rect.x}
-                    step={0.1}
-                    onChange={(v) =>
-                        update((d) => {
-                            const l = d.blur.layers[index];
-                            if (l) l.rect.x = v;
-                        })
-                    }
-                />
-                <NumberField
-                    label="Область Y, %"
-                    value={layer.rect.y}
-                    step={0.1}
-                    onChange={(v) =>
-                        update((d) => {
-                            const l = d.blur.layers[index];
-                            if (l) l.rect.y = v;
-                        })
-                    }
-                />
-                <NumberField
-                    label="Область W, %"
-                    value={layer.rect.w}
-                    min={1}
-                    step={0.1}
-                    onChange={(v) =>
-                        update((d) => {
-                            const l = d.blur.layers[index];
-                            if (l) l.rect.w = v;
-                        })
-                    }
-                />
-                <NumberField
-                    label="Область H, %"
-                    value={layer.rect.h}
-                    min={1}
-                    step={0.1}
-                    onChange={(v) =>
-                        update((d) => {
-                            const l = d.blur.layers[index];
-                            if (l) l.rect.h = v;
-                        })
-                    }
-                />
-            </div>
-            <button
-                type="button"
-                title="Сбросить область слоя на весь блок"
-                className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2.5 py-1.5 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text"
-                onClick={() =>
-                    update((d) => {
-                        const l = d.blur.layers[index];
-                        if (l) l.rect = { x: 0, y: 0, w: 100, h: 100 };
-                    })
-                }
-            >
-                Во весь блок
-            </button>
-            <div className="flex flex-col gap-2 border-t border-lab-border pt-2.5">
-                <Toggle
-                    label="Маска растворения"
-                    checked={layer.mask !== null}
-                    onChange={(v) => {
-                        update((d) => {
-                            const l = d.blur.layers[index];
-                            if (l) l.mask = v ? defaultLinearGradient() : null;
-                        });
-                        if (v) setActiveTarget({ kind: 'blurMask', layer: index });
-                    }}
-                />
-                {layer.mask !== null && (
-                    <GradientEditor target={{ kind: 'blurMask', layer: index }} />
-                )}
-            </div>
-            <div className="flex flex-col gap-2 border-t border-lab-border pt-2.5">
-                <SegmentedControl
-                    value={
-                        layer.gradient !== null
-                            ? ('gradient' as const)
-                            : layer.background !== null
-                              ? ('color' as const)
-                              : ('none' as const)
-                    }
-                    options={[
-                        { value: 'none' as const, label: 'Нет' },
-                        { value: 'color' as const, label: 'Цвет' },
-                        { value: 'gradient' as const, label: 'Градиент' },
-                    ]}
-                    onChange={(v) => {
-                        update((d) => {
-                            const l = d.blur.layers[index];
-                            if (l === undefined) return;
-                            if (v === 'none') {
-                                l.gradient = null;
-                                l.background = null;
-                            } else if (v === 'color') {
-                                l.gradient = null;
-                                if (l.background === null) {
-                                    l.background = 'rgba(255, 255, 255, 0.2)';
-                                }
-                            } else if (l.gradient === null) {
-                                l.gradient = defaultLinearGradient(0, [
-                                    { id: uid(), pos: 0, color: '#101010', alpha: 0.4 },
-                                    { id: uid(), pos: 100, color: '#101010', alpha: 0 },
-                                ]);
-                            }
-                        });
-                        if (v === 'gradient') setActiveTarget({ kind: 'blurBg', layer: index });
-                        else if (activeTarget.kind === 'blurBg' && activeTarget.layer === index) {
-                            setActiveTarget({ kind: 'layer', index: 0 });
-                        }
-                    }}
-                />
-                {layer.gradient === null && bgParsed !== null && (
-                    <>
-                        <ColorField
-                            label="Подложка"
-                            value={bgParsed.hex}
-                            onChange={(hex, continuous) =>
-                                setLayerBackground(hex, bgParsed.alpha, continuous === true)
-                            }
-                            onGestureStart={pushHistory}
-                            onClear={() =>
-                                update((d) => {
-                                    const l = d.blur.layers[index];
-                                    if (l) l.background = null;
-                                })
-                            }
-                        />
-                        <UnitSlider
-                            label="Прозрачность подложки"
-                            value={bgParsed.alpha}
-                            min={0}
-                            max={1}
-                            step={0.01}
-                            onChange={(v, continuous) =>
-                                setLayerBackground(bgParsed.hex, v, continuous === true)
-                            }
-                            onGestureStart={pushHistory}
-                        />
-                    </>
-                )}
-                {layer.gradient !== null && (
-                    <GradientEditor target={{ kind: 'blurBg', layer: index }} />
-                )}
-            </div>
         </div>
     );
 }
 
-/** Правая панель: блок, стейдж, слои, маска, blur, clip-text. */
-export function Inspector() {
+/**
+ * Карточка blur-слоя: видимость, радиус, ось затухания и 4 зоны маски
+ * (начало → половина → полный). Клик по заголовку делает слой активным на
+ * холсте (линия, точки и границы зон). Легаси-поля слоя (область, заливка)
+ * редакторов не имеют — только приведение к стандарту.
+ */
+function BlurLayerCard({ index }: { index: number }) {
+    const layer = useLabStore((s) => s.state.blur.layers[index]);
     const state = useLabStore((s) => s.state);
-    const activeTarget = useLabStore((s) => s.activeTarget);
+    const isActive = useLabStore(
+        (s) => s.activeTarget.kind === 'blurMask' && s.activeTarget.layer === index
+    );
     const update = useLabStore((s) => s.update);
     const pushHistory = useLabStore((s) => s.pushHistory);
-    const setActiveTarget = useLabStore((s) => s.setActiveTarget);
+    const selectBlurLayer = useLabStore((s) => s.selectBlurLayer);
+    if (layer === undefined) return null;
+    const role = BLUR_ROLE[index] ?? BLUR_ROLE[1];
+    // потолок слайдера не ниже текущего радиуса (легаси-слои с большим радиусом)
+    const radiusMax = Math.max(role.max, Math.ceil(layer.radius));
+    const zonesInfo = fadeZonesFromMask(layer.mask);
+    const zones = zonesInfo?.zones ?? DEFAULT_ZONES[index] ?? DEFAULT_ZONES[1];
+    const setZones = (z: FadeZones, transient = false) =>
+        update(
+            (d) => {
+                const l = d.blur.layers[index];
+                if (l) applyFadeZones(l, z);
+            },
+            { transient }
+        );
+    const edgeIssue = blurEdgeIssues(state).find((issue) => issue.layer === index) ?? null;
+
+    return (
+        <div
+            className={`flex flex-col gap-2.5 rounded-lg border p-2.5 ${
+                isActive ? 'border-lab-accent bg-lab-panel2' : 'border-lab-border bg-lab-panel2/60'
+            }`}
+        >
+            <div className="flex items-center gap-2">
+                <button
+                    type="button"
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                    title="Сделать слой активным на холсте: линия, точки и границы зон"
+                    onClick={() => selectBlurLayer(index)}
+                >
+                    <span className="text-[11px] leading-none text-lab-text">
+                        {index + 1} · {role.name}
+                    </span>
+                    <span className="font-mono text-[10px] leading-none text-lab-muted">
+                        {role.pseudo}
+                    </span>
+                </button>
+                <Toggle
+                    checked={layer.visible}
+                    onChange={(v) =>
+                        update((d) => {
+                            const l = d.blur.layers[index];
+                            if (l) l.visible = v;
+                        })
+                    }
+                />
+            </div>
+            <UnitSlider
+                label="Радиус"
+                unit="px"
+                value={layer.radius}
+                min={0}
+                max={radiusMax}
+                step={0.5}
+                onChange={(v, continuous) =>
+                    update(
+                        (d) => {
+                            const l = d.blur.layers[index];
+                            if (l) l.radius = v;
+                        },
+                        { transient: continuous === true }
+                    )
+                }
+                onGestureStart={pushHistory}
+            />
+            {layer.mask === null ? (
+                <button
+                    type="button"
+                    className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2.5 py-1.5 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text"
+                    onClick={() =>
+                        update((d) => {
+                            const l = d.blur.layers[index];
+                            if (l) setFade(l, DEFAULT_ZONES[index] ?? DEFAULT_ZONES[1], 180);
+                        })
+                    }
+                >
+                    Включить затухание (4 зоны)
+                </button>
+            ) : zonesInfo === null ? (
+                <div className="flex flex-col gap-1.5">
+                    <p className="text-[10px] leading-relaxed text-lab-muted">
+                        Маска радиальная (старый формат) — стандарт требует линейных 4 зон
+                    </p>
+                    <button
+                        type="button"
+                        className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2.5 py-1.5 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text"
+                        onClick={() =>
+                            update((d) => {
+                                const l = d.blur.layers[index];
+                                if (l) setFade(l, DEFAULT_ZONES[index] ?? DEFAULT_ZONES[1], 180);
+                            })
+                        }
+                    >
+                        Линейное затухание
+                    </button>
+                </div>
+            ) : (
+                <>
+                    <div className="w-[88px]">
+                        <NumberField
+                            label="Угол оси, °"
+                            value={fadeAngle(layer)}
+                            step={1}
+                            onChange={(v) =>
+                                update((d) => {
+                                    const l = d.blur.layers[index];
+                                    if (l) setFade(l, zones, v);
+                                })
+                            }
+                        />
+                    </div>
+                    <div className="flex flex-col gap-2 border-t border-lab-border pt-2.5">
+                        <span className="text-[11px] leading-none text-lab-muted">
+                            Затухание по оси: 0 → ½ → 1
+                        </span>
+                        <UnitSlider
+                            label="Начало (0)"
+                            unit="%"
+                            value={zones.start}
+                            min={0}
+                            max={100}
+                            step={0.1}
+                            onChange={(v, continuous) =>
+                                setZones(withZone(zones, 'start', v), continuous === true)
+                            }
+                            onGestureStart={pushHistory}
+                        />
+                        <UnitSlider
+                            label="Середина (0.5)"
+                            unit="%"
+                            value={zones.mid}
+                            min={0}
+                            max={100}
+                            step={0.1}
+                            onChange={(v, continuous) =>
+                                setZones(withZone(zones, 'mid', v), continuous === true)
+                            }
+                            onGestureStart={pushHistory}
+                        />
+                        <UnitSlider
+                            label="Полный (1)"
+                            unit="%"
+                            value={zones.end}
+                            min={0}
+                            max={100}
+                            step={0.1}
+                            onChange={(v, continuous) =>
+                                setZones(withZone(zones, 'end', v), continuous === true)
+                            }
+                            onGestureStart={pushHistory}
+                        />
+                    </div>
+                </>
+            )}
+            {!isFullRect(layer.rect) && (
+                <div className="flex flex-col gap-1.5">
+                    {edgeIssue !== null && (
+                        <p className="rounded border border-amber-500/50 bg-amber-500/10 px-2 py-1.5 text-[10px] leading-relaxed text-amber-400">
+                            Слой ограничен областью (старый формат) — у кромки видна резкая граница
+                            блюра
+                        </p>
+                    )}
+                    <button
+                        type="button"
+                        title="Слой всегда растянут на всю область"
+                        className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2.5 py-1.5 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text"
+                        onClick={() =>
+                            update((d) => {
+                                const l = d.blur.layers[index];
+                                if (l) l.rect = { x: 0, y: 0, w: 100, h: 100 };
+                            })
+                        }
+                    >
+                        Растянуть на всю область
+                    </button>
+                </div>
+            )}
+            {(layer.gradient !== null || layer.background !== null) && (
+                <button
+                    type="button"
+                    title="Заливка blur-слоя — старый формат; затемнение задаётся во вкладке «Затемнение»"
+                    className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2.5 py-1.5 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text"
+                    onClick={() =>
+                        update((d) => {
+                            const l = d.blur.layers[index];
+                            if (l) {
+                                l.gradient = null;
+                                l.background = null;
+                            }
+                        })
+                    }
+                >
+                    Убрать заливку слоя
+                </button>
+            )}
+        </div>
+    );
+}
+
+/** Вкладка «Блюр»: всегда два blur-слоя (::before и ::after) + подбор по макету. */
+function BlurTab() {
+    const blur = useLabStore((s) => s.state.blur);
+    const update = useLabStore((s) => s.update);
+
+    // всегда два блюра: недостающие слои создаются по ролям
+    const fillLayers = (d: BlockState) => {
+        while (d.blur.layers.length < 2) {
+            d.blur.layers.push(defaultBlurLayer(d.blur.layers.length));
+        }
+    };
+
+    return (
+        <div className="flex flex-col gap-3">
+            <Toggle
+                label="Блюр — два псевдоэлемента"
+                checked={blur.enabled}
+                onChange={(v) => {
+                    update((d) => {
+                        d.blur.enabled = v;
+                        if (v) fillLayers(d);
+                    });
+                    // первый слой сразу активен на холсте
+                    if (v) useLabStore.getState().selectBlurLayer(0);
+                }}
+            />
+            {blur.enabled && (
+                <>
+                    {blur.layers.map((layer, i) => (
+                        <BlurLayerCard key={layer.id} index={i} />
+                    ))}
+                    {blur.layers.length < 2 && (
+                        <button
+                            type="button"
+                            title="Верхний блюр: ::after с большим радиусом поверх нижнего"
+                            className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2.5 py-1.5 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text"
+                            onClick={() =>
+                                update((d) => {
+                                    fillLayers(d);
+                                })
+                            }
+                        >
+                            + Верхний блюр (::after)
+                        </button>
+                    )}
+                    <p className="text-[10px] leading-relaxed text-lab-muted">
+                        Нижний (::before) — малый радиус 5–6 px, затухает выше; верхний (::after) —
+                        радиус 10–30 px, накладывается на вторую половину затухания нижнего. Оба на
+                        всю область; маска каждого — 4 зоны по оси: 0 → до 0.5 → до 1 → 1
+                    </p>
+                    <BlurFitPanel />
+                </>
+            )}
+        </div>
+    );
+}
+
+/** Затемнение по умолчанию: тёмный градиент книзу (под текст читается низ карточки). */
+function defaultVeilGradient(): LinearGradient {
+    return defaultLinearGradient(180, [
+        { id: uid(), pos: 0, color: '#101010', alpha: 0 },
+        { id: uid(), pos: 100, color: '#101010', alpha: 0.6 },
+    ]);
+}
+
+function defaultVeilLayer(): BgLayer {
+    return {
+        id: uid(),
+        visible: true,
+        opacity: 1,
+        blend: 'normal',
+        gradient: defaultVeilGradient(),
+        rect: { x: 0, y: 0, w: 100, h: 100 },
+    };
+}
+
+const veilCardClass = (isActive: boolean): string =>
+    `flex flex-col gap-2.5 rounded-lg border p-2.5 ${
+        isActive ? 'border-lab-accent bg-lab-panel2' : 'border-lab-border bg-lab-panel2/60'
+    }`;
+
+const smallBtn =
+    'cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2.5 py-1.5 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text';
+const iconBtn =
+    'flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-lab-border bg-lab-panel2 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text';
+
+/**
+ * Вкладка «Затемнение»: обёртка с двумя псевдоэлементами (::before и ::after),
+ * лежит под блюром — используется, когда макет темнее резкого кадра.
+ * Клик по заголовку делает псевдоэлемент активным на холсте.
+ */
+function VeilTab() {
+    const layers = useLabStore((s) => s.state.layers);
+    const activeTarget = useLabStore((s) => s.activeTarget);
+    const underlay = useLabStore((s) => s.state.blur.underlay);
+    const update = useLabStore((s) => s.update);
+    const pushHistory = useLabStore((s) => s.pushHistory);
+    const selectVeilLayer = useLabStore((s) => s.selectVeilLayer);
+    const underlayParsed = underlay.color
+        ? (parseRgba(underlay.color) ?? { hex: '#000000', alpha: 0.45 })
+        : null;
+
+    const addVeil = () => {
+        update((d) => {
+            d.layers.push(defaultVeilLayer());
+        });
+        selectVeilLayer(useLabStore.getState().state.layers.length - 1);
+    };
+
+    return (
+        <div className="flex flex-col gap-3">
+            <p className="text-[10px] leading-relaxed text-lab-muted">
+                Затемнение — обёртка <span className="font-mono">.gradient-block__veil</span> с двумя
+                псевдоэлементами, лежит под блюром. Нужно не всегда — добавляй, когда карточка в
+                макете темнее резкого кадра
+            </p>
+            {layers.map((layer, i) => (
+                <div
+                    key={layer.id}
+                    className={veilCardClass(
+                        activeTarget.kind === 'layer' && activeTarget.index === i
+                    )}
+                >
+                    <div className="flex items-center gap-2">
+                        <button
+                            type="button"
+                            className="min-w-0 flex-1 cursor-pointer text-left"
+                            title="Сделать псевдоэлемент активным на холсте"
+                            onClick={() => selectVeilLayer(i)}
+                        >
+                            <span className="text-[11px] leading-none text-lab-text">
+                                Затемнение
+                            </span>{' '}
+                            <span className="font-mono text-[10px] leading-none text-lab-muted">
+                                {i === 0 ? '::before' : i === 1 ? '::after' : `::псевдо ${i + 1}`}
+                            </span>
+                        </button>
+                        <Toggle
+                            checked={layer.visible}
+                            onChange={(v) =>
+                                update((d) => {
+                                    const l = d.layers[i];
+                                    if (l) l.visible = v;
+                                })
+                            }
+                        />
+                        <button
+                            type="button"
+                            title="Убрать затемнение"
+                            className={iconBtn}
+                            onClick={() => {
+                                update((d) => {
+                                    d.layers.splice(i, 1);
+                                });
+                                // индексы слоёв после удаления сдвинулись — активный остаётся в пределах
+                                selectVeilLayer(Math.max(0, Math.min(i, layers.length - 2)));
+                            }}
+                        >
+                            ×
+                        </button>
+                    </div>
+                    {!isFullRect(layer.rect) && (
+                        <button
+                            type="button"
+                            title="Растянуть псевдоэлемент на всю область"
+                            className={smallBtn}
+                            onClick={() =>
+                                update((d) => {
+                                    const l = d.layers[i];
+                                    if (l) l.rect = { x: 0, y: 0, w: 100, h: 100 };
+                                })
+                            }
+                        >
+                            Во весь блок
+                        </button>
+                    )}
+                    <GradientEditor target={{ kind: 'layer', index: i }} showLayerControls={false} />
+                </div>
+            ))}
+            {layers.length < 2 && (
+                <button
+                    type="button"
+                    className={smallBtn}
+                    onClick={addVeil}
+                >
+                    {layers.length === 0 ? 'Добавить затемнение' : '+ Затемнение (::after)'}
+                </button>
+            )}
+            {underlay.enabled && (
+                <div className="flex flex-col gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5">
+                    <span className="text-[10px] leading-relaxed text-amber-200">
+                        Подложка затемнения старого формата включена в этом стейте и рендерится под
+                        блюром
+                    </span>
+                    <Toggle
+                        label="Подложка затемнения"
+                        checked={underlay.enabled}
+                        onChange={(v) =>
+                            update((d) => {
+                                d.blur.underlay.enabled = v;
+                            })
+                        }
+                    />
+                    {underlay.gradient !== null && (
+                        <GradientEditor target={{ kind: 'underlay' }} showLayerControls={false} />
+                    )}
+                    {underlay.gradient === null && underlayParsed !== null && (
+                        <>
+                            <ColorField
+                                label="Цвет подложки"
+                                value={underlayParsed.hex}
+                                onChange={(hex, continuous) =>
+                                    update(
+                                        (d) => {
+                                            d.blur.underlay.color = rgbaString(
+                                                hex,
+                                                underlayParsed.alpha
+                                            );
+                                        },
+                                        { transient: continuous === true }
+                                    )
+                                }
+                                onGestureStart={pushHistory}
+                                onClear={() =>
+                                    update((d) => {
+                                        d.blur.underlay.color = null;
+                                    })
+                                }
+                            />
+                            <UnitSlider
+                                label="Прозрачность подложки"
+                                value={underlayParsed.alpha}
+                                min={0}
+                                max={1}
+                                step={0.01}
+                                onChange={(v, continuous) =>
+                                    update(
+                                        (d) => {
+                                            d.blur.underlay.color = rgbaString(underlayParsed.hex, v);
+                                        },
+                                        { transient: continuous === true }
+                                    )
+                                }
+                                onGestureStart={pushHistory}
+                            />
+                        </>
+                    )}
+                </div>
+            )}
+        </div>
+    );
+}
+
+/** Вкладка «Карточка»: геометрия блока и её фон (цвет / градиент / картинка). */
+function CardTab() {
+    const state = useLabStore((s) => s.state);
+    const update = useLabStore((s) => s.update);
+    const pushHistory = useLabStore((s) => s.pushHistory);
     const fileRef = useRef<HTMLInputElement>(null);
-    const stageFileRef = useRef<HTMLInputElement>(null);
-    // подпись под кнопкой «Из буфера»: нет прав / нет картинки в буфере
-    const [clipboardNote, setClipboardNote] = useState<string | null>(null);
 
     const patchBase = (patch: Partial<BaseSpec>, transient = false) => {
         update(
@@ -445,6 +783,175 @@ export function Inspector() {
             });
     };
 
+    return (
+        <div className="flex flex-col gap-3">
+            <div className="grid grid-cols-2 gap-2">
+                <NumberField
+                    label="Ширина, px"
+                    value={state.w}
+                    min={24}
+                    onChange={(v) =>
+                        update((d) => {
+                            d.w = v;
+                        })
+                    }
+                />
+                <NumberField
+                    label="Высота, px"
+                    value={state.h}
+                    min={24}
+                    onChange={(v) =>
+                        update((d) => {
+                            d.h = v;
+                        })
+                    }
+                />
+                <NumberField
+                    label="Радиус, px"
+                    value={state.radius}
+                    min={0}
+                    onChange={(v) =>
+                        update((d) => {
+                            d.radius = v;
+                        })
+                    }
+                />
+                <SelectField
+                    label="Наложение блока"
+                    value={state.blockBlend}
+                    options={BLEND_MODES}
+                    onChange={(v) =>
+                        update((d) => {
+                            d.blockBlend = v;
+                        })
+                    }
+                />
+                <NumberField
+                    label="X, px"
+                    value={state.x}
+                    onChange={(v) =>
+                        update((d) => {
+                            d.x = v;
+                        })
+                    }
+                />
+                <NumberField
+                    label="Y, px"
+                    value={state.y}
+                    onChange={(v) =>
+                        update((d) => {
+                            d.y = v;
+                        })
+                    }
+                />
+            </div>
+            <SegmentedControl
+                value={state.base.kind}
+                options={[
+                    { value: 'color' as const, label: 'Цвет' },
+                    { value: 'gradient' as const, label: 'Градиент' },
+                    { value: 'image' as const, label: 'Картинка' },
+                ]}
+                onChange={(v) => patchBase({ kind: v })}
+            />
+            {state.base.kind === 'color' ? (
+                <ColorField
+                    label="Цвет карточки"
+                    value={state.base.color}
+                    onChange={(hex, continuous) => patchBase({ color: hex }, continuous === true)}
+                    onGestureStart={pushHistory}
+                />
+            ) : state.base.kind === 'gradient' ? (
+                <GradientEditor target={{ kind: 'base' }} showLayerControls={false} />
+            ) : (
+                <div className="flex flex-col gap-2.5">
+                    <input
+                        ref={fileRef}
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={onPickFile}
+                    />
+                    <div className="flex items-center gap-2">
+                        {state.base.image && (
+                            <img
+                                src={state.base.image}
+                                alt=""
+                                className="h-8 w-12 shrink-0 rounded border border-lab-border object-cover"
+                            />
+                        )}
+                        <button
+                            type="button"
+                            className="min-w-0 flex-1 cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2 py-1.5 text-xs hover:border-lab-accent"
+                            onClick={() => fileRef.current?.click()}
+                        >
+                            {state.base.image ? 'Заменить картинку' : 'Загрузить'}
+                        </button>
+                        {state.base.image && (
+                            <button
+                                type="button"
+                                title="Убрать картинку"
+                                className={iconBtn}
+                                onClick={() => patchBase({ image: null })}
+                            >
+                                ×
+                            </button>
+                        )}
+                    </div>
+                    <SelectField
+                        label="Вписывание"
+                        value={state.base.fit}
+                        options={BASE_FITS}
+                        onChange={(v) => patchBase({ fit: v })}
+                    />
+                    <button
+                        type="button"
+                        className={`${smallBtn} disabled:cursor-default disabled:opacity-40`}
+                        disabled={state.base.image === null}
+                        title="Ширина/высота под аспект натурального размера картинки (меньшая деформация)"
+                        onClick={fitBlockToImage}
+                    >
+                        Подогнать блок под картинку
+                    </button>
+                    <UnitSlider
+                        label="Позиция X"
+                        unit="%"
+                        value={state.base.posX}
+                        min={0}
+                        max={100}
+                        step={1}
+                        onChange={(v, continuous) => patchBase({ posX: v }, continuous === true)}
+                        onGestureStart={pushHistory}
+                    />
+                    <UnitSlider
+                        label="Позиция Y"
+                        unit="%"
+                        value={state.base.posY}
+                        min={0}
+                        max={100}
+                        step={1}
+                        onChange={(v, continuous) => patchBase({ posY: v }, continuous === true)}
+                        onGestureStart={pushHistory}
+                    />
+                    <p className="text-[10px] leading-relaxed text-lab-muted">
+                        Для подбора по макету картинка блока — резкий кадр (без блюра), макет — та же
+                        карточка с блюром
+                    </p>
+                </div>
+            )}
+            <ExportRecalcPanel />
+        </div>
+    );
+}
+
+/** Фон под карточкой (стейдж): по нему виден динамический блюр — содержимое за блоком. */
+function StageSection() {
+    const state = useLabStore((s) => s.state);
+    const update = useLabStore((s) => s.update);
+    const pushHistory = useLabStore((s) => s.pushHistory);
+    const stageFileRef = useRef<HTMLInputElement>(null);
+    const [clipboardNote, setClipboardNote] = useState<string | null>(null);
+
     const patchStage = (patch: Partial<StageSpec>, transient = false) => {
         update(
             (d) => {
@@ -490,585 +997,190 @@ export function Inspector() {
         }
     };
 
-    // цвет underlay — тоже rgba-строка
-    const underlay = state.blur.underlay;
-    const underlayParsed = underlay.color
-        ? (parseRgba(underlay.color) ?? { hex: '#000000', alpha: 0.45 })
-        : null;
-
-    const setUnderlayColor = (hex: string, alpha: number, transient: boolean) => {
-        update(
-            (d) => {
-                d.blur.underlay.color = rgbaString(hex, alpha);
-            },
-            { transient }
-        );
-    };
-
     return (
-        <aside className="flex w-[360px] shrink-0 flex-col overflow-y-auto border-l border-lab-border bg-lab-panel">
-            <CollapsibleSection title="Блок">
-                <div className="grid grid-cols-2 gap-2">
-                    <NumberField
-                        label="Ширина, px"
-                        value={state.w}
-                        min={24}
-                        onChange={(v) =>
-                            update((d) => {
-                                d.w = v;
-                            })
-                        }
-                    />
-                    <NumberField
-                        label="Высота, px"
-                        value={state.h}
-                        min={24}
-                        onChange={(v) =>
-                            update((d) => {
-                                d.h = v;
-                            })
-                        }
-                    />
-                    <NumberField
-                        label="Радиус, px"
-                        value={state.radius}
-                        min={0}
-                        onChange={(v) =>
-                            update((d) => {
-                                d.radius = v;
-                            })
-                        }
-                    />
-                    <NumberField
-                        label="X, px"
-                        value={state.x}
-                        onChange={(v) =>
-                            update((d) => {
-                                d.x = v;
-                            })
-                        }
-                    />
-                    <NumberField
-                        label="Y, px"
-                        value={state.y}
-                        onChange={(v) =>
-                            update((d) => {
-                                d.y = v;
-                            })
-                        }
-                    />
-                    <SelectField
-                        label="Наложение блока"
-                        value={state.blockBlend}
-                        options={BLEND_MODES}
-                        onChange={(v) =>
-                            update((d) => {
-                                d.blockBlend = v;
-                            })
-                        }
-                    />
-                </div>
-                <SegmentedControl
-                    value={state.base.kind}
-                    options={[
-                        { value: 'color' as const, label: 'Цвет' },
-                        { value: 'gradient' as const, label: 'Градиент' },
-                        { value: 'image' as const, label: 'Картинка' },
-                    ]}
-                    onChange={(v) => {
-                        patchBase({ kind: v });
-                        if (v === 'gradient') {
-                            setActiveTarget({ kind: 'base' });
-                        } else if (activeTarget.kind === 'base') {
-                            setActiveTarget({ kind: 'layer', index: 0 });
-                        }
-                    }}
+        <>
+            <SegmentedControl
+                value={state.stage.bg}
+                options={[
+                    { value: 'checker' as const, label: 'Шахматка' },
+                    { value: 'solid' as const, label: 'Цвет' },
+                    { value: 'image' as const, label: 'Картинка' },
+                ]}
+                onChange={(v) => patchStage({ bg: v })}
+            />
+            {state.stage.bg === 'solid' && (
+                <ColorField
+                    label="Цвет фона"
+                    value={state.stage.color}
+                    onChange={(hex, continuous) => patchStage({ color: hex }, continuous === true)}
+                    onGestureStart={pushHistory}
                 />
-                {state.base.kind === 'color' ? (
-                    <ColorField
-                        label="Цвет базы"
-                        value={state.base.color}
-                        onChange={(hex, continuous) =>
-                            patchBase({ color: hex }, continuous === true)
-                        }
-                        onGestureStart={pushHistory}
+            )}
+            {state.stage.bg === 'image' && (
+                <>
+                    <input
+                        ref={stageFileRef}
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={onStagePickFile}
                     />
-                ) : state.base.kind === 'gradient' ? (
-                    <GradientEditor target={{ kind: 'base' }} />
-                ) : (
-                    <div className="flex flex-col gap-2.5">
-                        <input
-                            ref={fileRef}
-                            type="file"
-                            accept="image/*"
-                            className="hidden"
-                            onChange={onPickFile}
-                        />
+                    {state.stage.image !== null ? (
                         <div className="flex items-center gap-2">
-                            {state.base.image && (
-                                <img
-                                    src={state.base.image}
-                                    alt=""
-                                    className="h-8 w-12 shrink-0 rounded border border-lab-border object-cover"
-                                />
-                            )}
+                            <img
+                                src={state.stage.image}
+                                alt=""
+                                className="h-8 w-12 shrink-0 rounded border border-lab-border object-cover"
+                            />
                             <button
                                 type="button"
                                 className="min-w-0 flex-1 cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2 py-1.5 text-xs hover:border-lab-accent"
-                                onClick={() => fileRef.current?.click()}
-                            >
-                                {state.base.image ? 'Заменить картинку' : 'Загрузить'}
-                            </button>
-                            {state.base.image && (
-                                <button
-                                    type="button"
-                                    title="Убрать картинку"
-                                    className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-lab-border bg-lab-panel2 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text"
-                                    onClick={() => patchBase({ image: null })}
-                                >
-                                    ×
-                                </button>
-                            )}
-                        </div>
-                        <SelectField
-                            label="Вписывание"
-                            value={state.base.fit}
-                            options={BASE_FITS}
-                            onChange={(v) => patchBase({ fit: v })}
-                        />
-                        <button
-                            type="button"
-                            className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2 py-1.5 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text disabled:cursor-default disabled:opacity-40"
-                            disabled={state.base.image === null}
-                            title="Ширина/высота под аспект натурального размера картинки (меньшая деформация)"
-                            onClick={fitBlockToImage}
-                        >
-                            Подогнать блок под картинку
-                        </button>
-                        <UnitSlider
-                            label="Позиция X"
-                            unit="%"
-                            value={state.base.posX}
-                            min={0}
-                            max={100}
-                            step={1}
-                            onChange={(v, continuous) =>
-                                patchBase({ posX: v }, continuous === true)
-                            }
-                            onGestureStart={pushHistory}
-                        />
-                        <UnitSlider
-                            label="Позиция Y"
-                            unit="%"
-                            value={state.base.posY}
-                            min={0}
-                            max={100}
-                            step={1}
-                            onChange={(v, continuous) =>
-                                patchBase({ posY: v }, continuous === true)
-                            }
-                            onGestureStart={pushHistory}
-                        />
-                    </div>
-                )}
-                <ExportRecalcPanel />
-            </CollapsibleSection>
-
-            <CollapsibleSection title="Стейдж" defaultOpen={false}>
-                <SegmentedControl
-                    value={state.stage.bg}
-                    options={[
-                        { value: 'checker' as const, label: 'Шахматка' },
-                        { value: 'solid' as const, label: 'Цвет' },
-                        { value: 'image' as const, label: 'Картинка' },
-                    ]}
-                    onChange={(v) => patchStage({ bg: v })}
-                />
-                {state.stage.bg === 'solid' && (
-                    <ColorField
-                        label="Цвет фона"
-                        value={state.stage.color}
-                        onChange={(hex, continuous) =>
-                            patchStage({ color: hex }, continuous === true)
-                        }
-                        onGestureStart={pushHistory}
-                    />
-                )}
-                {state.stage.bg === 'image' && (
-                    <>
-                        <input
-                            ref={stageFileRef}
-                            type="file"
-                            accept="image/*"
-                            className="hidden"
-                            onChange={onStagePickFile}
-                        />
-                        {state.stage.image !== null ? (
-                            <div className="flex items-center gap-2">
-                                <img
-                                    src={state.stage.image}
-                                    alt=""
-                                    className="h-8 w-12 shrink-0 rounded border border-lab-border object-cover"
-                                />
-                                <button
-                                    type="button"
-                                    className="min-w-0 flex-1 cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2 py-1.5 text-xs hover:border-lab-accent"
-                                    onClick={() => stageFileRef.current?.click()}
-                                >
-                                    Заменить
-                                </button>
-                                <button
-                                    type="button"
-                                    title="Убрать картинку"
-                                    className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-lab-border bg-lab-panel2 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text"
-                                    onClick={() =>
-                                        patchStage({
-                                            image: null,
-                                            x: 0,
-                                            y: 0,
-                                            scale: 100,
-                                        })
-                                    }
-                                >
-                                    ×
-                                </button>
-                            </div>
-                        ) : (
-                            <div
-                                className="flex cursor-pointer flex-col items-center gap-1 rounded-md border border-dashed border-lab-border px-3 py-4 text-center hover:border-lab-accent"
                                 onClick={() => stageFileRef.current?.click()}
                             >
-                                <span className="text-xs">Перетащите скриншот на стейдж</span>
-                                <span className="text-[10px]">или кликните для выбора файла</span>
-                            </div>
-                        )}
-                        <button
-                            type="button"
-                            className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2 py-1.5 text-xs hover:border-lab-accent"
-                            onClick={() => void onStageClipboard()}
-                        >
-                            Из буфера
-                        </button>
-                        {clipboardNote !== null && (
-                            <p className="text-[10px] leading-relaxed text-lab-muted">
-                                {clipboardNote}
-                            </p>
-                        )}
-                        <div className="grid grid-cols-2 gap-2">
-                            <NumberField
-                                label="X, px"
-                                value={state.stage.x}
-                                onChange={(v) => patchStage({ x: v })}
-                            />
-                            <NumberField
-                                label="Y, px"
-                                value={state.stage.y}
-                                onChange={(v) => patchStage({ y: v })}
-                            />
-                        </div>
-                        <div className="grid grid-cols-[1fr_auto] items-end gap-2">
-                            <NumberField
-                                label="Масштаб, %"
-                                value={state.stage.scale}
-                                min={1}
-                                step={1}
-                                onChange={(v) => patchStage({ scale: v })}
-                            />
-                            <button
-                                type="button"
-                                title="Сбросить смещение и масштаб картинки"
-                                className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2.5 py-1.5 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text"
-                                onClick={() => patchStage({ x: 0, y: 0, scale: 100 })}
-                            >
-                                Сбросить вид
+                                Заменить
                             </button>
-                        </div>
-                    </>
-                )}
-                <Toggle
-                    label="Isolation (Backdrop Root)"
-                    checked={state.stage.isolated}
-                    onChange={(v) => patchStage({ isolated: v })}
-                />
-                <p className="text-[10px] leading-relaxed text-lab-muted">
-                    Пустое место стейджа перетаскивает фон. Изоляция включена — blur-слой сэмплит
-                    только содержимое блока (как в реальном браузере с isolation на родителе и в
-                    анализе, clamp-to-edge у кромок); выключи, чтобы blur блёрил картинку стейджа
-                </p>
-            </CollapsibleSection>
-
-            <CollapsibleSection title="Слои градиентов">
-                <LayerList />
-                {activeTarget.kind === 'layer' && <GradientEditor target={activeTarget} />}
-            </CollapsibleSection>
-
-            <CollapsibleSection title="Маска блока" defaultOpen={false}>
-                <Toggle
-                    label="Включить маску"
-                    checked={state.mask.enabled}
-                    onChange={(v) => {
-                        update((d) => {
-                            d.mask.enabled = v;
-                        });
-                        if (v) setActiveTarget({ kind: 'mask' });
-                    }}
-                />
-                {state.mask.enabled && <GradientEditor target={{ kind: 'mask' }} />}
-            </CollapsibleSection>
-
-            <CollapsibleSection title="Размытие" defaultOpen={false}>
-                <Toggle
-                    label="Включить размытие"
-                    checked={state.blur.enabled}
-                    onChange={(v) => {
-                        update((d) => {
-                            d.blur.enabled = v;
-                            // чистый холст: первое включение создаёт слой 0 по умолчанию
-                            if (v && d.blur.layers.length === 0) {
-                                d.blur.layers = [defaultBlurLayer()];
-                            }
-                        });
-                        // слой с заливкой уже есть — сразу открываем его редактор
-                        const first = state.blur.layers[0];
-                        if (v && first !== undefined && first.gradient !== null) {
-                            setActiveTarget({ kind: 'blurBg', layer: 0 });
-                        }
-                    }}
-                />
-                {state.blur.enabled && (
-                    <div className="flex flex-col gap-2.5">
-                        {state.blur.layers.map((layer, i) => (
-                            <BlurLayerCard key={layer.id} index={i} />
-                        ))}
-                        <button
-                            type="button"
-                            title="Второй blur-слой: пара ::before/::after — меньший радиус выше, больший ниже (копирует rect/маску последнего)"
-                            className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2.5 py-1.5 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text disabled:cursor-default disabled:opacity-40"
-                            disabled={state.blur.layers.length >= 2}
-                            onClick={() =>
-                                update((d) => {
-                                    // новый слой копирует rect/маску последнего —
-                                    // удобно докручивать поверх готовой геометрии
-                                    const src = d.blur.layers[d.blur.layers.length - 1];
-                                    if (src !== undefined) {
-                                        d.blur.layers.push({ ...structuredClone(src), id: uid() });
-                                    } else {
-                                        d.blur.layers.push(defaultBlurLayer());
-                                    }
-                                })
-                            }
-                        >
-                            + слой
-                        </button>
-                        <p className="text-[10px] leading-relaxed text-lab-muted">
-                            Два слоя = пара ::before/::after или два div: слой с меньшим радиусом
-                            выше, с большим ниже; верхний блюрит уже заблюренный нижний в зоне
-                            пересечения
-                        </p>
-                    </div>
-                )}
-                {/* underlay рендерится независимо от blur.enabled — контролы
-                    доступны всегда, чтобы юзер мог его выключить и без blur */}
-                <div className="flex flex-col gap-2.5 border-t border-lab-border pt-2.5">
-                    {' '}
-                    <Toggle
-                        label="Подложка затемнения (::before)"
-                        checked={underlay.enabled}
-                        onChange={(v) => {
-                            update((d) => {
-                                d.blur.underlay.enabled = v;
-                            });
-                            if (v && underlay.gradient !== null) {
-                                setActiveTarget({ kind: 'underlay' });
-                            }
-                        }}
-                    />
-                    {underlay.enabled && (
-                        <>
-                            <div className="grid grid-cols-2 gap-2">
-                                <NumberField
-                                    label="Подложка X, %"
-                                    value={underlay.rect.x}
-                                    step={0.1}
-                                    onChange={(v) =>
-                                        update((d) => {
-                                            d.blur.underlay.rect.x = v;
-                                        })
-                                    }
-                                />
-                                <NumberField
-                                    label="Подложка Y, %"
-                                    value={underlay.rect.y}
-                                    step={0.1}
-                                    onChange={(v) =>
-                                        update((d) => {
-                                            d.blur.underlay.rect.y = v;
-                                        })
-                                    }
-                                />
-                                <NumberField
-                                    label="Подложка W, %"
-                                    value={underlay.rect.w}
-                                    min={1}
-                                    step={0.1}
-                                    onChange={(v) =>
-                                        update((d) => {
-                                            d.blur.underlay.rect.w = v;
-                                        })
-                                    }
-                                />
-                                <NumberField
-                                    label="Подложка H, %"
-                                    value={underlay.rect.h}
-                                    min={1}
-                                    step={0.1}
-                                    onChange={(v) =>
-                                        update((d) => {
-                                            d.blur.underlay.rect.h = v;
-                                        })
-                                    }
-                                />
-                            </div>
                             <button
                                 type="button"
-                                title="Сбросить область подложки на весь блок"
-                                className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2.5 py-1.5 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text"
+                                title="Убрать картинку"
+                                className={iconBtn}
                                 onClick={() =>
-                                    update((d) => {
-                                        d.blur.underlay.rect = { x: 0, y: 0, w: 100, h: 100 };
+                                    patchStage({
+                                        image: null,
+                                        x: 0,
+                                        y: 0,
+                                        scale: 100,
                                     })
                                 }
                             >
-                                Во весь блок
+                                ×
                             </button>
-                            <SegmentedControl
-                                value={
-                                    underlay.gradient !== null
-                                        ? ('gradient' as const)
-                                        : underlay.color !== null
-                                          ? ('color' as const)
-                                          : ('none' as const)
-                                }
-                                options={[
-                                    { value: 'none' as const, label: 'Нет' },
-                                    { value: 'color' as const, label: 'Цвет' },
-                                    { value: 'gradient' as const, label: 'Градиент' },
-                                ]}
-                                onChange={(v) => {
-                                    update((d) => {
-                                        if (v === 'none') {
-                                            d.blur.underlay.gradient = null;
-                                            d.blur.underlay.color = null;
-                                        } else if (v === 'color') {
-                                            d.blur.underlay.gradient = null;
-                                            if (d.blur.underlay.color === null) {
-                                                d.blur.underlay.color = 'rgba(0, 0, 0, 0.45)';
-                                            }
-                                        } else if (d.blur.underlay.gradient === null) {
-                                            d.blur.underlay.gradient = defaultLinearGradient(0, [
-                                                {
-                                                    id: uid(),
-                                                    pos: 0,
-                                                    color: '#101010',
-                                                    alpha: 0.4,
-                                                },
-                                                {
-                                                    id: uid(),
-                                                    pos: 100,
-                                                    color: '#101010',
-                                                    alpha: 0,
-                                                },
-                                            ]);
-                                        }
-                                    });
-                                    if (v === 'gradient') {
-                                        setActiveTarget({ kind: 'underlay' });
-                                    } else if (activeTarget.kind === 'underlay') {
-                                        setActiveTarget({ kind: 'layer', index: 0 });
-                                    }
-                                }}
-                            />
-                            {underlay.gradient === null && underlayParsed !== null && (
-                                <>
-                                    <ColorField
-                                        label="Цвет подложки"
-                                        value={underlayParsed.hex}
-                                        onChange={(hex, continuous) =>
-                                            setUnderlayColor(
-                                                hex,
-                                                underlayParsed.alpha,
-                                                continuous === true
-                                            )
-                                        }
-                                        onGestureStart={pushHistory}
-                                        onClear={() =>
-                                            update((d) => {
-                                                d.blur.underlay.color = null;
-                                            })
-                                        }
-                                    />
-                                    <UnitSlider
-                                        label="Прозрачность подложки"
-                                        value={underlayParsed.alpha}
-                                        min={0}
-                                        max={1}
-                                        step={0.01}
-                                        onChange={(v, continuous) =>
-                                            setUnderlayColor(
-                                                underlayParsed.hex,
-                                                v,
-                                                continuous === true
-                                            )
-                                        }
-                                        onGestureStart={pushHistory}
-                                    />
-                                </>
-                            )}
-                            {underlay.gradient !== null && (
-                                <GradientEditor target={{ kind: 'underlay' }} />
-                            )}
-                        </>
+                        </div>
+                    ) : (
+                        <div
+                            className="flex cursor-pointer flex-col items-center gap-1 rounded-md border border-dashed border-lab-border px-3 py-4 text-center hover:border-lab-accent"
+                            onClick={() => stageFileRef.current?.click()}
+                        >
+                            <span className="text-xs">Перетащите картинку на стейдж</span>
+                            <span className="text-[10px]">или кликните для выбора файла</span>
+                        </div>
                     )}
+                    <button
+                        type="button"
+                        className={smallBtn}
+                        onClick={() => void onStageClipboard()}
+                    >
+                        Из буфера
+                    </button>
+                    {clipboardNote !== null && (
+                        <p className="text-[10px] leading-relaxed text-lab-muted">
+                            {clipboardNote}
+                        </p>
+                    )}
+                    <div className="grid grid-cols-2 gap-2">
+                        <NumberField
+                            label="X, px"
+                            value={state.stage.x}
+                            onChange={(v) => patchStage({ x: v })}
+                        />
+                        <NumberField
+                            label="Y, px"
+                            value={state.stage.y}
+                            onChange={(v) => patchStage({ y: v })}
+                        />
+                    </div>
+                    <div className="grid grid-cols-[1fr_auto] items-end gap-2">
+                        <NumberField
+                            label="Масштаб, %"
+                            value={state.stage.scale}
+                            min={1}
+                            step={1}
+                            onChange={(v) => patchStage({ scale: v })}
+                        />
+                        <button
+                            type="button"
+                            title="Сбросить смещение и масштаб картинки"
+                            className={smallBtn}
+                            onClick={() => patchStage({ x: 0, y: 0, scale: 100 })}
+                        >
+                            Сбросить вид
+                        </button>
+                    </div>
+                </>
+            )}
+            <Toggle
+                label="Динамический блюр (без изоляции)"
+                checked={!state.stage.isolated}
+                onChange={(v) => patchStage({ isolated: !v })}
+            />
+            <p className="text-[10px] leading-relaxed text-lab-muted">
+                Включено — блюр размывает то, что лежит за карточкой (картинка фона, содержимое
+                страницы). Выключено — только содержимое самой карточки, как с isolation на
+                родителе. Пустое место стейджа перетаскивает фон
+            </p>
+        </>
+    );
+}
+
+const TABS: { value: InspectorTab; label: string }[] = [
+    { value: 'veil', label: 'Затемнение' },
+    { value: 'blur', label: 'Блюр' },
+    { value: 'card', label: 'Карточка' },
+    { value: 'ref', label: 'Макет' },
+];
+
+/**
+ * Правая панель — вкладки инструмента: Затемнение (обёртка с двумя
+ * псевдоэлементами), Блюр (два псевдоэлемента + подбор по макету), Карточка
+ * (блок и её фон), Макет (референс и анализ). Открытая вкладка определяет,
+ * чей слой активен на холсте.
+ */
+export function Inspector() {
+    const tab = useLabStore((s) => s.tab);
+    const setTab = useLabStore((s) => s.setTab);
+
+    return (
+        <aside className="flex w-[360px] shrink-0 flex-col overflow-y-auto border-l border-lab-border bg-lab-panel">
+            <div className="flex shrink-0 gap-1 border-b border-lab-border p-2">
+                {TABS.map((t) => (
+                    <button
+                        key={t.value}
+                        type="button"
+                        className={`flex-1 cursor-pointer rounded-md px-2 py-1.5 text-xs whitespace-nowrap transition-colors ${
+                            tab === t.value
+                                ? 'bg-lab-accent text-white'
+                                : 'text-lab-muted hover:bg-lab-panel2 hover:text-lab-text'
+                        }`}
+                        onClick={() => setTab(t.value)}
+                    >
+                        {t.label}
+                    </button>
+                ))}
+            </div>
+            {tab === 'blur' && (
+                <div className="flex flex-col gap-3 p-4">
+                    <BlurTab />
                 </div>
-            </CollapsibleSection>
-
-            <CollapsibleSection title="Текст с градиентом" defaultOpen={false}>
-                <Toggle
-                    label="Включить текст"
-                    checked={state.clipText.enabled}
-                    onChange={(v) => {
-                        update((d) => {
-                            d.clipText.enabled = v;
-                        });
-                        if (v) setActiveTarget({ kind: 'clipText' });
-                    }}
-                />
-                {state.clipText.enabled && (
-                    <>
-                        <label className="flex min-w-0 flex-col gap-1">
-                            <span className="text-[11px] leading-none text-lab-muted">Текст</span>
-                            <input
-                                className="w-full min-w-0 rounded-md border border-lab-border bg-lab-panel2 px-2 py-1.5 text-xs outline-none focus:border-lab-accent"
-                                value={state.clipText.text}
-                                onChange={(e) =>
-                                    update((d) => {
-                                        d.clipText.text = e.target.value;
-                                    })
-                                }
-                            />
-                        </label>
-                        <GradientEditor target={{ kind: 'clipText' }} />
-                    </>
-                )}
-            </CollapsibleSection>
-
-            <CollapsibleSection title="Анимация маски" defaultOpen={false}>
-                <AnimSection />
-            </CollapsibleSection>
-
-            <CollapsibleSection title="Сравнение с макетом" defaultOpen={false}>
-                <CompareSection />
-            </CollapsibleSection>
+            )}
+            {tab === 'veil' && (
+                <div className="flex flex-col gap-3 p-4">
+                    <VeilTab />
+                </div>
+            )}
+            {tab === 'card' && (
+                <>
+                    <div className="flex flex-col gap-3 p-4">
+                        <CardTab />
+                    </div>
+                    <CollapsibleSection title="Фон под карточкой" defaultOpen={false}>
+                        <StageSection />
+                    </CollapsibleSection>
+                </>
+            )}
+            {tab === 'ref' && (
+                <div className="flex flex-col gap-3 p-4">
+                    <CompareSection />
+                </div>
+            )}
         </aside>
     );
 }

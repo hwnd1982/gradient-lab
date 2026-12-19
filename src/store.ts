@@ -4,6 +4,7 @@ import { applyNumericPath } from './lib/sweepPath';
 import { readGradient } from './targets';
 import type {
     Analysis,
+    BlurFit,
     BlockState,
     Gradient,
     GradientTarget,
@@ -85,6 +86,40 @@ export function sameTarget(a: GradientTarget, b: GradientTarget): boolean {
     return true;
 }
 
+/**
+ * Вкладки инспектора. Открытая вкладка определяет, чей слой активен на
+ * холсте (хендлы, анализ): blur — маска выбранного blur-слоя, veil —
+ * выбранный псевдоэлемент затемнения, card/ref — база (хендлов градиента
+ * нет, пока база не градиентная).
+ */
+export type InspectorTab = 'blur' | 'veil' | 'card' | 'ref';
+
+/** Таргет вкладки: слой выбранной карточки, если он есть, иначе слот 0. */
+function tabTarget(
+    state: BlockState,
+    tab: InspectorTab,
+    blurLayer: number,
+    veilLayer: number
+): GradientTarget {
+    if (tab === 'blur') {
+        return { kind: 'blurMask', layer: state.blur.layers[blurLayer] !== undefined ? blurLayer : 0 };
+    }
+    if (tab === 'veil') {
+        return { kind: 'layer', index: state.layers[veilLayer] !== undefined ? veilLayer : 0 };
+    }
+    return { kind: 'base' };
+}
+
+/**
+ * Таргет для анализа, когда у активного таргета нет градиента (пустой слот
+ * затемнения, слой за диапазоном): маска первого blur-слоя, иначе база —
+ * попиксельный дифф и подбор блюров считаются всегда, когда есть референс.
+ */
+export function fallbackAnalysisTarget(state: BlockState): GradientTarget {
+    const first = state.blur.layers.findIndex((l) => l.mask !== null);
+    return first >= 0 ? { kind: 'blurMask', layer: first } : { kind: 'base' };
+}
+
 /** UI-режимы сравнения (не часть BlockState — не сериализуются и не undo-ятся). */
 export interface CompareUI {
     /** глаз: постоянная видимость overlay (клавиша `\` — временное скрытие) */
@@ -111,9 +146,22 @@ export interface PickedColor {
 
 interface LabStore {
     state: BlockState;
-    /** какой градиент сейчас редактируется (канвас-хэндлы + инспектор) */
+    /** открытая вкладка инспектора — чей слой активен на холсте */
+    tab: InspectorTab;
+    /** выбранная карточка блюра: 0 — нижний (::before), 1 — верхний (::after) */
+    blurLayer: number;
+    /** выбранный псевдоэлемент затемнения: 0 — ::before, 1 — ::after */
+    veilLayer: number;
+    /** какой градиент сейчас редактируется (канвас-хэндлы + инспектор) — следует вкладке */
     activeTarget: GradientTarget;
     selectedStopId: string | null;
+    /**
+     * последний подбор двух блюров по референсу (analysis.blurFit); key —
+     * поля, от которых он зависит (резкий кадр, референс, его трансформ,
+     * ось). Пересчитывается только при смене key — правки радиусов и стопов
+     * его не трогают.
+     */
+    blurFit: { key: string; fit: BlurFit | null } | null;
     compareUI: CompareUI;
     /** идёт ли проигрывание анимации маски (UI-флаг, не сериализуется) */
     animPlaying: boolean;
@@ -166,6 +214,15 @@ interface LabStore {
     /** Один push в past в начале жеста (паре к transient-обновлениям). */
     pushHistory(): void;
     setActiveTarget(t: GradientTarget): void;
+    /** Открыть вкладку: активный на холсте слой — её (выбранная карточка вкладки). */
+    setTab(t: InspectorTab): void;
+    /** Выбрать blur-слой (карточка вкладки «Блюр») — его маска активна на холсте. */
+    selectBlurLayer(i: number): void;
+    /** Выбрать псевдоэлемент затемнения (карточка вкладки «Затемнение»). */
+    selectVeilLayer(i: number): void;
+    setBlurFit(key: string, fit: BlurFit | null): void;
+    /** Активный таргет — слой открытой вкладки (после merge-правок стейта). */
+    resyncTabTarget(): void;
     setSelectedStop(id: string | null): void;
     setCompareUI(patch: Partial<CompareUI>): void;
     setAnalysis(a: Analysis | null, diff?: HTMLCanvasElement | null): void;
@@ -230,8 +287,12 @@ export const useLabStore = create<LabStore>()((set, get) => {
 
     return {
         state: defaultBlockState(),
-        activeTarget: { kind: 'layer', index: 0 },
+        tab: 'blur',
+        blurLayer: 0,
+        veilLayer: 0,
+        activeTarget: { kind: 'blurMask', layer: 0 },
         selectedStopId: null,
+        blurFit: null,
         compareUI: { visible: true, dragRef: false, eyedropper: false, pick: null },
         animPlaying: false,
         devApiAvailable: false,
@@ -263,12 +324,19 @@ export const useLabStore = create<LabStore>()((set, get) => {
         },
 
         replace: (next, opts) => {
+            // активный на холсте слой следует вкладке и после полной замены стейта
+            // (чужой PUT, share-ссылка, пресет-файл): слой вкладки мог появиться или исчезнуть
+            const target = tabTarget(next, get().tab, get().blurLayer, get().veilLayer);
             if (opts?.undoable === false) {
-                set({ state: next });
+                set({ state: next, activeTarget: target });
                 syncFit();
                 return;
             }
-            set({ state: next, past: [...get().past, get().state].slice(-MAX_HISTORY) });
+            set({
+                state: next,
+                activeTarget: target,
+                past: [...get().past, get().state].slice(-MAX_HISTORY),
+            });
             syncFit();
         },
 
@@ -285,9 +353,42 @@ export const useLabStore = create<LabStore>()((set, get) => {
 
         // ручной выбор таргета в UI снимает агентский override анализа —
         // следующий GET /api/analysis?target= его вернёт; профиль сбрасываем
-        // в ось: лучи/колонки — выбор под конкретный таргет, а не глобальный
+        // в ось: лучи/колонки — выбор под конкретный таргет, а не глобальный.
+        // Выделение стопа гасим: оно принадлежало прежнему таргету
         setActiveTarget: (t) =>
-            set({ activeTarget: t, analysisTarget: null, analysisProfile: 'axis' }),
+            set({ activeTarget: t, analysisTarget: null, analysisProfile: 'axis', selectedStopId: null }),
+        // вкладка = активный слой: хендлы, анализ и выбранный стоп следуют ей
+        setTab: (t) => {
+            if (get().tab === t) return;
+            set((s) => ({
+                tab: t,
+                activeTarget: tabTarget(s.state, t, s.blurLayer, s.veilLayer),
+                analysisTarget: null,
+                analysisProfile: 'axis',
+                selectedStopId: null,
+            }));
+        },
+        selectBlurLayer: (i) =>
+            set((s) => ({
+                tab: 'blur',
+                blurLayer: i,
+                activeTarget: tabTarget(s.state, 'blur', i, s.veilLayer),
+                analysisTarget: null,
+                selectedStopId: null,
+            })),
+        selectVeilLayer: (i) =>
+            set((s) => ({
+                tab: 'veil',
+                veilLayer: i,
+                activeTarget: tabTarget(s.state, 'veil', s.blurLayer, i),
+                analysisTarget: null,
+                selectedStopId: null,
+            })),
+        setBlurFit: (key, fit) => set({ blurFit: { key, fit } }),
+        // пересчитать активный таргет по текущей вкладке — после merge-правок
+        // стейта (пресет): слой вкладки мог появиться или исчезнуть
+        resyncTabTarget: () =>
+            set((s) => ({ activeTarget: tabTarget(s.state, s.tab, s.blurLayer, s.veilLayer) })),
         setSelectedStop: (id) => set({ selectedStopId: id }),
         setAnalysis: (a, diff = null) =>
             set({

@@ -191,8 +191,9 @@ for (const f of NULL_FIELDS) {
     check(`resolve: ${f || "''"} → null`, resolveNumericPath(state, f) === null);
 }
 
-// алиас без слоя: дефолтный стейт с layers=[] — слоя 0 нет, путь не существует
+// алиас без слоя: слои сняты — слоя 0 нет, путь не существует (дефолт — два блюра)
 const emptyBlur = defaultBlockState();
+emptyBlur.blur.layers = [];
 check(
     'resolve: blur.radius при layers=[] → null',
     resolveNumericPath(emptyBlur, 'blur.radius') === null
@@ -231,9 +232,10 @@ check(
         draft.blur.layers[0].gradient.angle === 137 &&
         state.blur.layers[0].gradient.stops[1].alpha === 0.42 // исходник не мутирован
 );
+const enabledBefore = draft.blur.enabled;
 check(
     'apply: не-числовой лист — отказ без записи',
-    applyNumericPath(draft, 'blur.enabled', 1) === false && draft.blur.enabled === false
+    applyNumericPath(draft, 'blur.enabled', 1) === false && draft.blur.enabled === enabledBefore
 );
 check(
     'apply: индекс за диапазоном — отказ',

@@ -264,6 +264,8 @@ function makeState(radius) {
     s.radius = radius;
     s.base.kind = 'color';
     s.base.color = '#2e6e5e';
+    // дефолт — стандарт двух блюров; тесты на плоских цветах, мок канваса blur не рисует
+    s.blur.enabled = false;
     s.compare.refImage = 'mock'; // computeAnalysis не читает, для чистоты стейта
     return s;
 }

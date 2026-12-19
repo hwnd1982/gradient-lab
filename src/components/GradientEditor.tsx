@@ -31,6 +31,8 @@ import { DistributeIcon, ReverseIcon } from './icons';
 
 interface GradientEditorProps {
     target: GradientTarget;
+    /** false — без блока параметров слоя (непрозрачность/наложение/область): для псевдоэлементов затемнения */
+    showLayerControls?: boolean;
 }
 
 function toRadial(g: Gradient): RadialGradient {
@@ -58,7 +60,7 @@ function round01(n: number): number {
 }
 
 /** Главный редактор градиента таргета (layer / mask / blur-таргеты / underlay / clipText / anim). */
-export function GradientEditor({ target }: GradientEditorProps) {
+export function GradientEditor({ target, showLayerControls = true }: GradientEditorProps) {
     const gradient = useLabStore((s) => s.getGradient(target));
     const selectedStopId = useLabStore((s) => s.selectedStopId);
     const setSelectedStop = useLabStore((s) => s.setSelectedStop);
@@ -405,7 +407,7 @@ export function GradientEditor({ target }: GradientEditorProps) {
                 </div>
             )}
 
-            {layer !== null && (
+            {showLayerControls && layer !== null && (
                 <div className="flex flex-col gap-2.5 border-t border-lab-border pt-2.5">
                     <UnitSlider
                         label="Непрозрачность слоя"
@@ -480,7 +482,7 @@ export function GradientEditor({ target }: GradientEditorProps) {
                     title={
                         refImage !== null
                             ? 'Сэмплировать референс вдоль оси градиента и подобрать стопы'
-                            : 'Сначала загрузите референс в секции «Сравнение с макетом»'
+                            : 'Сначала загрузите референс во вкладке «Макет»'
                     }
                     onClick={() => void onAutofit()}
                 >

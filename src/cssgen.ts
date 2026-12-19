@@ -13,10 +13,11 @@ export interface BaseImageHint {
 
 export interface PreviewResult {
     block: CSSProperties;
-    /** слои backdrop-blur в DOM-порядке: слой 0 ниже, слой 1 поверх */
+    /** два псевдоэлемента блюра в порядке наложения: слой 0 — ::before (нижний), слой 1 — ::after (верхний) */
     blur: CSSProperties[];
-    /** подложка затемнения под blur (base → layers → underlay → blur) */
+    /** легаси-подложка затемнения под blur (base → слои → underlay → blur) */
     underlay: CSSProperties | null;
+    /** затемнение: обёртка с двумя псевдоэлементами — слои 0/1 (::before/::after) */
     layers: CSSProperties[];
     baseImage: BaseImageHint | null;
     /**
@@ -175,7 +176,8 @@ function cssFit(fit: 'cover' | 'contain' | 'fill'): string {
 
 /**
  * Видимые слои backdrop-blur (превью/экспорт едины): пусто, когда blur
- * выключен; невидимые слои (visible: false) не рендерятся.
+ * выключен; невидимые слои (visible: false) не рендерятся. Первый видимый —
+ * ::before (нижний), второй — ::after (верхний).
  */
 export function visibleBlurLayers(state: BlockState): BlurLayer[] {
     return state.blur.enabled ? state.blur.layers.filter((l) => l.visible) : [];
@@ -374,28 +376,42 @@ export function stateToCssText(state: BlockState, opts: ExportTextOpts = {}): st
         );
     }
 
-    state.layers.forEach((layer, i) => {
-        out.push('', `/* слой ${i + 1} */`, `.gradient-block__layer--${i + 1} {`);
-        out.push('    position: absolute;');
-        // rect слоя: полный — короткое inset: 0, иначе 4 декларации отдельными
-        // строками (как у __blur; в indented Sass запятые дали бы мусорный список)
-        if (isFullRect(layer.rect)) {
-            out.push('    inset: 0;');
-        } else {
-            out.push(`    left: ${fmtNum(layer.rect.x)}%;`);
-            out.push(`    top: ${fmtNum(layer.rect.y)}%;`);
-            out.push(`    width: ${fmtNum(layer.rect.w)}%;`);
-            out.push(`    height: ${fmtNum(layer.rect.h)}%;`);
+    // затемнение — обёртка с двумя псевдоэлементами: слои 0/1 — ::before/::after
+    // первой обёртки, 2/3 — второй (легаси-стейты с 3+ слоями) и т.д.
+    for (let i = 0; i < state.layers.length; i += 2) {
+        const wrapper = i === 0 ? '.gradient-block__veil' : `.gradient-block__veil-${i / 2 + 1}`;
+        out.push(
+            '',
+            '/* затемнение — обёртка с двумя псевдоэлементами, между блюрами блока: над ::before, под ::after */',
+            `${wrapper} {`,
+            '    position: absolute;',
+            '    inset: 0;',
+            '    pointer-events: none;',
+            '}'
+        );
+        for (let j = i; j < Math.min(i + 2, state.layers.length); j++) {
+            const layer = state.layers[j];
+            out.push(`${wrapper}::${j % 2 === 0 ? 'before' : 'after'} {`);
+            out.push("    content: '';", '    position: absolute;');
+            if (isFullRect(layer.rect)) {
+                out.push('    inset: 0;');
+            } else {
+                out.push(`    left: ${fmtNum(layer.rect.x)}%;`);
+                out.push(`    top: ${fmtNum(layer.rect.y)}%;`);
+                out.push(`    width: ${fmtNum(layer.rect.w)}%;`);
+                out.push(`    height: ${fmtNum(layer.rect.h)}%;`);
+            }
+            out.push('    pointer-events: none;');
+            out.push(`    background-image: ${g(layer.gradient)};`);
+            if (layer.opacity !== 1) {
+                out.push(`    opacity: ${fmtNum(layer.opacity)};`);
+            }
+            if (layer.blend !== 'normal') {
+                out.push(`    mix-blend-mode: ${layer.blend};`);
+            }
+            out.push('}');
         }
-        out.push(`    background-image: ${g(layer.gradient)};`);
-        if (layer.opacity !== 1) {
-            out.push(`    opacity: ${fmtNum(layer.opacity)};`);
-        }
-        if (layer.blend !== 'normal') {
-            out.push(`    mix-blend-mode: ${layer.blend};`);
-        }
-        out.push('}');
-    });
+    }
 
     if (state.blur.underlay.enabled) {
         out.push(
@@ -404,7 +420,7 @@ export function stateToCssText(state: BlockState, opts: ExportTextOpts = {}): st
             '.gradient-block__blur-underlay {'
         );
         out.push('    position: absolute;');
-        // rect — 4 декларации отдельными строками (как у __blur в Sass)
+        // rect — 4 декларации отдельными строками (как у __veil выше)
         out.push(`    left: ${fmtNum(state.blur.underlay.rect.x)}%;`);
         out.push(`    top: ${fmtNum(state.blur.underlay.rect.y)}%;`);
         out.push(`    width: ${fmtNum(state.blur.underlay.rect.w)}%;`);
@@ -418,27 +434,30 @@ export function stateToCssText(state: BlockState, opts: ExportTextOpts = {}): st
     }
 
     const blurLayers = visibleBlurLayers(state);
-    if (blurLayers.length === 1) {
+    if (blurLayers.length > 0) {
         out.push(
             '',
-            '/* blur-слой: ограниченная область + фон + блюр + маска на одном элементе */'
-        );
-    } else if (blurLayers.length > 1) {
-        out.push(
-            '',
-            '/* blur-слои: два элемента — пара ::before/::after или два div, на усмотрение вёрстки;',
-            '   __blur (слой 1) раньше в DOM и ниже, __blur-2 (слой 2) поверх: его backdrop блюрит',
-            '   уже заблюренный слой 1 в зоне пересечения, как в браузере */'
+            '/* блюр — два псевдоэлемента самого блока: ::before нижний (малый радиус,',
+            '   затухание начинается выше), ::after верхний (радиус больше, накладывается',
+            '   на вторую половину затухания нижнего); контент карточки — position: relative;',
+            '   z-index: 1, чтобы остаться над блюром */'
         );
     }
     blurLayers.forEach((layer, i) => {
-        out.push(i === 0 ? '.gradient-block__blur {' : '.gradient-block__blur-2 {');
-        out.push('    position: absolute;');
-        // rect — 4 декларации отдельными строками, как у __blur-underlay выше
-        out.push(`    left: ${fmtNum(layer.rect.x)}%;`);
-        out.push(`    top: ${fmtNum(layer.rect.y)}%;`);
-        out.push(`    width: ${fmtNum(layer.rect.w)}%;`);
-        out.push(`    height: ${fmtNum(layer.rect.h)}%;`);
+        if (i > 0) out.push('');
+        out.push(i === 0 ? '.gradient-block::before {' : '.gradient-block::after {');
+        out.push("    content: '';", '    position: absolute;');
+        // rect: полный — короткое inset: 0 (слой всегда растянут на всю область),
+        // иначе 4 декларации отдельными строками (как у __veil выше)
+        if (isFullRect(layer.rect)) {
+            out.push('    inset: 0;');
+        } else {
+            out.push(`    left: ${fmtNum(layer.rect.x)}%;`);
+            out.push(`    top: ${fmtNum(layer.rect.y)}%;`);
+            out.push(`    width: ${fmtNum(layer.rect.w)}%;`);
+            out.push(`    height: ${fmtNum(layer.rect.h)}%;`);
+        }
+        out.push('    pointer-events: none;');
         out.push(`    -webkit-backdrop-filter: blur(${fmtNum(layer.radius)}px);`);
         out.push(`    backdrop-filter: blur(${fmtNum(layer.radius)}px);`);
         if (layer.gradient !== null) {
@@ -552,28 +571,38 @@ export function stateToSassText(state: BlockState, opts: ExportTextOpts = {}): s
         out.push('        -webkit-mask-image: $anim-to', '        mask-image: $anim-to');
     }
 
-    state.layers.forEach((layer, i) => {
-        out.push('', `    // слой ${i + 1}`, `    &__layer--${i + 1}`);
-        out.push('        position: absolute');
-        // rect слоя: полный — короткое inset: 0, иначе каждая декларация rect
-        // отдельной строкой: в indented Sass запятые превратили бы это в одну
-        // декларацию left с мусорным списком значений (как у __blur)
-        if (isFullRect(layer.rect)) {
-            out.push('        inset: 0');
-        } else {
-            out.push(`        left: ${fmtNum(layer.rect.x)}%`);
-            out.push(`        top: ${fmtNum(layer.rect.y)}%`);
-            out.push(`        width: ${fmtNum(layer.rect.w)}%`);
-            out.push(`        height: ${fmtNum(layer.rect.h)}%`);
+    // затемнение — обёртка с двумя псевдоэлементами: слои 0/1 — &::before/&::after
+    // первой обёртки, 2/3 — второй (легаси-стейты с 3+ слоями) и т.д.
+    for (let i = 0; i < state.layers.length; i += 2) {
+        const wrapper = i === 0 ? '&__veil' : `&__veil-${i / 2 + 1}`;
+        out.push(
+            '',
+            '    // затемнение — обёртка с двумя псевдоэлементами, между блюрами блока: над ::before, под ::after',
+            `    ${wrapper}`
+        );
+        out.push('        position: absolute', '        inset: 0', '        pointer-events: none');
+        for (let j = i; j < Math.min(i + 2, state.layers.length); j++) {
+            const layer = state.layers[j];
+            out.push(`        &::${j % 2 === 0 ? 'before' : 'after'}`);
+            out.push("            content: ''", '            position: absolute');
+            if (isFullRect(layer.rect)) {
+                out.push('            inset: 0');
+            } else {
+                out.push(`            left: ${fmtNum(layer.rect.x)}%`);
+                out.push(`            top: ${fmtNum(layer.rect.y)}%`);
+                out.push(`            width: ${fmtNum(layer.rect.w)}%`);
+                out.push(`            height: ${fmtNum(layer.rect.h)}%`);
+            }
+            out.push('            pointer-events: none');
+            out.push(`            background-image: $g-${j + 1}`);
+            if (layer.opacity !== 1) {
+                out.push(`            opacity: ${fmtNum(layer.opacity)}`);
+            }
+            if (layer.blend !== 'normal') {
+                out.push(`            mix-blend-mode: ${layer.blend}`);
+            }
         }
-        out.push(`        background-image: $g-${i + 1}`);
-        if (layer.opacity !== 1) {
-            out.push(`        opacity: ${fmtNum(layer.opacity)}`);
-        }
-        if (layer.blend !== 'normal') {
-            out.push(`        mix-blend-mode: ${layer.blend}`);
-        }
-    });
+    }
 
     if (state.blur.underlay.enabled) {
         out.push(
@@ -595,30 +624,31 @@ export function stateToSassText(state: BlockState, opts: ExportTextOpts = {}): s
         }
     }
 
-    if (blurLayers.length === 1) {
+    if (blurLayers.length > 0) {
         out.push(
             '',
-            '    // blur-слой: ограниченная область + фон + блюр + маска на одном элементе',
-            '    &__blur'
-        );
-    } else if (blurLayers.length > 1) {
-        out.push(
-            '',
-            '    // blur-слои: два элемента — пара ::before/::after или два div, на усмотрение',
-            '    // вёрстки; &__blur (слой 1) раньше в DOM и ниже, &__blur-2 (слой 2) поверх:',
-            '    // его backdrop блюрит уже заблюренный слой 1 в зоне пересечения',
-            '    &__blur'
+            '    // блюр — два псевдоэлемента самого блока: ::before нижний (малый радиус,',
+            '    // затухание начинается выше), ::after верхний (радиус больше, накладывается',
+            '    // на вторую половину затухания нижнего); контент карточки — position: relative;',
+            '    // z-index: 1, чтобы остаться над блюром'
         );
     }
     blurLayers.forEach((layer, i) => {
-        if (i > 0) out.push('    &__blur-2');
-        out.push('        position: absolute');
-        // каждая декларация rect отдельной строкой: в indented Sass запятые
+        if (i > 0) out.push('');
+        out.push(i === 0 ? '    &::before' : '    &::after');
+        out.push("        content: ''", '        position: absolute');
+        // rect: полный — короткое inset: 0 (слой всегда растянут на всю область),
+        // иначе каждая декларация отдельной строкой: в indented Sass запятые
         // превратили бы это в одну декларацию left с мусорным списком значений
-        out.push(`        left: ${fmtNum(layer.rect.x)}%`);
-        out.push(`        top: ${fmtNum(layer.rect.y)}%`);
-        out.push(`        width: ${fmtNum(layer.rect.w)}%`);
-        out.push(`        height: ${fmtNum(layer.rect.h)}%`);
+        if (isFullRect(layer.rect)) {
+            out.push('        inset: 0');
+        } else {
+            out.push(`        left: ${fmtNum(layer.rect.x)}%`);
+            out.push(`        top: ${fmtNum(layer.rect.y)}%`);
+            out.push(`        width: ${fmtNum(layer.rect.w)}%`);
+            out.push(`        height: ${fmtNum(layer.rect.h)}%`);
+        }
+        out.push('        pointer-events: none');
         out.push(`        -webkit-backdrop-filter: blur(${fmtNum(layer.radius)}px)`);
         out.push(`        backdrop-filter: blur(${fmtNum(layer.radius)}px)`);
         if (layer.gradient) {

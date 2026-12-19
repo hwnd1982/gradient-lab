@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent } from 'react';
 import { uid } from '../schema';
-import { isAlphaTarget, readGradient, targetToKey } from '../targets';
+import { isAlphaTarget, readGradient, targetFromString, targetToKey } from '../targets';
 import { useLabStore } from '../store';
 import type { Analysis, AnalysisResidual, CompareSpec } from '../types';
 import { EyedropperIcon, EyeIcon, EyeOffIcon, MoveIcon } from './icons';
@@ -52,7 +52,15 @@ export function CompareSection() {
     const analysisTarget = useLabStore((s) => s.analysisTarget);
     const analysisProfile = useLabStore((s) => s.analysisProfile);
     const setAnalysisProfile = useLabStore((s) => s.setAnalysisProfile);
-    const hasActiveGradient = useLabStore((s) => s.getGradient(s.activeTarget) !== null);
+    const state = useLabStore((s) => s.state);
+    // есть ли градиент у таргета, в который уйдут предложенные стопы (агентский
+    // override → таргет самого анализа → активный)
+    const suggestedTarget =
+        analysis === null
+            ? null
+            : (analysisTarget ?? (targetFromString(analysis.target) ?? activeTarget));
+    const hasActiveGradient =
+        suggestedTarget !== null && readGradient(state, suggestedTarget) !== null;
     const setCompareUI = useLabStore((s) => s.setCompareUI);
     const setSelectedStop = useLabStore((s) => s.setSelectedStop);
     const update = useLabStore((s) => s.update);
@@ -102,7 +110,10 @@ export function CompareSection() {
     // и чёрный цвет, цветовые — color с альфой 1
     const applySuggested = () => {
         if (analysis === null) return;
-        const target = analysisTarget ?? activeTarget;
+        // таргет, для которого реально считался анализ (у активного таргета могло
+        // не быть градиента — тогда анализ шёл по фолбэку, и писать надо в него)
+        const target =
+            analysisTarget ?? (targetFromString(analysis.target) ?? activeTarget);
         const alphaLike = isAlphaTarget(target.kind);
         update((d) => {
             const g = readGradient(d, target);
@@ -118,9 +129,12 @@ export function CompareSection() {
     };
 
     const hasImage = compare.refImage !== null;
-    // кнопки режимов референса — только для режимов с картинкой-оверлеем
+    // глаз — во всех режимах с референсом: и оверлей, и heat-карта анализа глохнут
+    // при скрытом референсе, раньше в режиме «Анализ» вернуть показ было нечем;
+    // двигать и пипетка — только у режимов с картинкой-оверлеем
+    const hasMode = hasImage && compare.mode !== 'off';
     const hasRefOverlay =
-        hasImage &&
+        hasMode &&
         (compare.mode === 'opacity' ||
             compare.mode === 'difference' ||
             compare.mode === 'gray' ||
@@ -199,7 +213,12 @@ export function CompareSection() {
                     { value: 'split' as const, label: 'Разделить' },
                     { value: 'analysis' as const, label: 'Анализ' },
                 ]}
-                onChange={(v) => patchCompare({ mode: v })}
+                onChange={(v) => {
+                    patchCompare({ mode: v });
+                    // сменил режим — хочет его увидеть: показ включаем (глаз мог
+                    // остаться выключенным с прошлого режима)
+                    if (v !== 'off') setCompareUI({ visible: true });
+                }}
             />
 
             {compare.mode === 'opacity' && (
@@ -238,7 +257,7 @@ export function CompareSection() {
                 </>
             )}
 
-            {hasRefOverlay && (
+            {hasMode && (
                 <div className="flex flex-wrap items-center gap-2">
                     <button
                         type="button"
@@ -252,24 +271,28 @@ export function CompareSection() {
                     >
                         {compareUI.visible ? <EyeIcon /> : <EyeOffIcon />}
                     </button>
-                    <button
-                        type="button"
-                        title="Перетаскивать референс мышью; клик мимо — выключить"
-                        className={modeBtn(compareUI.dragRef)}
-                        onClick={() => setCompareUI({ dragRef: !compareUI.dragRef })}
-                    >
-                        <MoveIcon />
-                        Двигать
-                    </button>
-                    <button
-                        type="button"
-                        title="Пипетка: клик по референсу берёт цвет"
-                        className={modeBtn(compareUI.eyedropper)}
-                        onClick={() => setCompareUI({ eyedropper: !compareUI.eyedropper })}
-                    >
-                        <EyedropperIcon />
-                        Пипетка
-                    </button>
+                    {hasRefOverlay && (
+                        <>
+                            <button
+                                type="button"
+                                title="Перетаскивать референс мышью; клик мимо — выключить"
+                                className={modeBtn(compareUI.dragRef)}
+                                onClick={() => setCompareUI({ dragRef: !compareUI.dragRef })}
+                            >
+                                <MoveIcon />
+                                Двигать
+                            </button>
+                            <button
+                                type="button"
+                                title="Пипетка: клик по референсу берёт цвет"
+                                className={modeBtn(compareUI.eyedropper)}
+                                onClick={() => setCompareUI({ eyedropper: !compareUI.eyedropper })}
+                            >
+                                <EyedropperIcon />
+                                Пипетка
+                            </button>
+                        </>
+                    )}
                 </div>
             )}
 
@@ -372,12 +395,13 @@ export function CompareSection() {
                             {analysis === null ? (
                                 analysisMarker === 'gradientMissing' ? (
                                     <p className="text-[10px] leading-relaxed text-lab-muted">
-                                        У таргета нет градиента — анализ невозможен (слой за
-                                        диапазоном, маска/градиент не заданы)
+                                        Запрошенный агентом таргет без градиента — анализ
+                                        невозможен (слой за диапазоном, маска/градиент не заданы)
                                     </p>
                                 ) : (
                                     <p className="text-[10px] leading-relaxed text-lab-muted">
-                                        Метрики считаются автоматически ~0.5 c после правок
+                                        Метрики считаются автоматически ~0.5 c после правок;
+                                        heat-карта расхождений — в режиме «Анализ» выше
                                     </p>
                                 )
                             ) : (
@@ -469,7 +493,7 @@ export function CompareSection() {
                                     {analysis.hint !== undefined && analysis.hint !== '' && (
                                         <p
                                             className="text-[10px] leading-relaxed text-lab-accent"
-                                            title="«Движение к точке» — подсказка следующего шага по методике v2 (факты анализа + журнала)"
+                                            title="«Движение к точке» — подсказка следующего шага по методике v3 (факты анализа + журнала)"
                                         >
                                             {analysis.hint}
                                         </p>

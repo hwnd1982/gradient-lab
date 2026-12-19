@@ -144,10 +144,13 @@ export const BlurUnderlaySchema = z.object({
 export type BlurUnderlay = z.infer<typeof BlurUnderlaySchema>;
 
 /**
- * Слой backdrop-blur: до ДВУХ на блок (пара ::before/::after или два div).
- * Слой 0 ниже в DOM, слой 1 поверх — его backdrop блюрит уже заблюренный
- * результат слоя 0 в зоне пересечения (как в браузере). .default() на всех
- * необязательных полях — старые стейты без них остаются валидными.
+ * Слой backdrop-blur: всегда ДВА на блок — пара псевдоэлементов обёртки.
+ * Слой 0 — «нижний» (::before): малый радиус (5–6 px, максимум 10), затухание
+ * начинается выше. Слой 1 — «верхний» (::after): радиус 10–30 px, накладывается
+ * на вторую половину затухания нижнего; в DOM стоит поверх — его backdrop блюрит
+ * уже заблюренный результат слоя 0 в зоне пересечения (как в браузере).
+ * Слой растянут на всю область (rect = 0/0/100/100); маска — 4 зоны по оси
+ * (fadeMask). .default() на необязательных полях — старые стейты валидны.
  */
 export const BlurLayerSchema = z.object({
     id: z.string(),
@@ -331,15 +334,57 @@ export const AnalysisSchema = z.object({
     /** человеческая сводка «что править в первую очередь» */
     verdict: z.string(),
     /**
-     * «Движение к точке» (методика v2): подсказка следующего шага по фактам
+     * «Движение к точке» (методика v3): подсказка следующего шага по фактам
      * анализа + журнала. Считает приложение (computeHint) и отдаёт с анализом;
      * агенту — готовый переход фазы, юзеру — строка внизу панели анализа.
      */
     hint: z.string().optional(),
+    /**
+     * Подбор двух блюров по референсу (analysis.blurFit): сначала верхняя
+     * граница 1-го блюра, ниже — граница 2-го, затем линейность затухания и
+     * разница радиусов. null — референса нет либо блюр в нём не найден.
+     * Считает src/lib/blurFit.ts; prod-сервер хранит анализ как есть.
+     */
+    blurFit: z.lazy(() => BlurFitSchema.nullable()).optional(),
     /** Date.now() на момент расчёта */
     updatedAt: z.number(),
 });
 export type Analysis = z.infer<typeof AnalysisSchema>;
+
+/**
+ * Предполагаемые зоны одного блюра из анализа референса: позиции — % вдоль
+ * оси маски (0 = начало оси, при angle 180 — верх блока).
+ */
+export const BlurFitLayerSchema = z.object({
+    /** верхняя граница блюра: конец плато 0 (α=0), начало рампы */
+    start: z.number(),
+    /** точка половинной силы (α=0.5) */
+    mid: z.number(),
+    /** начало плато 1 (α=1) */
+    end: z.number(),
+    /** linear — середина на геометрической середине рампы; ease-in — медленный старт (середина правее); ease-out — быстрый старт */
+    linearity: z.enum(['linear', 'ease-in', 'ease-out']),
+    /** смещение середины от геометрической, доли длины рампы (−0.5..0.5); 0 — линейно */
+    skew: z.number(),
+    /** радиус, px блока (CSS blur()) */
+    radius: z.number(),
+});
+export type BlurFitLayer = z.infer<typeof BlurFitLayerSchema>;
+
+/** Результат подбора двух блюров: границы → линейность → радиусы. */
+export const BlurFitSchema = z.object({
+    /** ось анализа, deg (CSS-угол маски слоя 0: 180 = сверху вниз) */
+    angle: z.number(),
+    /** блюры в порядке оси: layers[0] — граница выше, layers[1] — ниже; один элемент — второй блюр не найден */
+    layers: z.array(BlurFitLayerSchema).max(2),
+    /** во сколько раз радиус верхнего больше нижнего (layers[1].radius / layers[0].radius); null — один блюр */
+    radiusRatio: z.number().nullable(),
+    /** доля изменения референса, объяснённая моделью двух блюров, 0..1 */
+    confidence: z.number(),
+    /** человеческая сводка: границы, линейность, радиусы */
+    verdict: z.string(),
+});
+export type BlurFit = z.infer<typeof BlurFitSchema>;
 
 /**
  * Маркер вместо анализа (POST/GET /api/__analysis): полный расчёт невозможен.
@@ -379,12 +424,14 @@ export const MethodologyPhaseSchema = z.object({
 export type MethodologyPhase = z.infer<typeof MethodologyPhaseSchema>;
 
 /**
- * Методика подгонки v2 — исполняемая процедура из одного места
- * (src/lib/methodology.ts): фазы F0–F6 + инварианты + тот же текст одним
- * блоком. Отдают dev-middleware и прод api/methodology.ts.
+ * Методика подбора двух блюров — исполняемая процедура из одного места
+ * (src/lib/methodology.ts): фазы + инварианты + тот же текст одним блоком.
+ * Отдают dev-middleware (v3 — из модуля) и прод api/methodology (снимок
+ * lab-sync/methodology.json: пока он не обновлён — v2, поэтому схема
+ * принимает обе версии).
  */
 export const MethodologySchema = z.object({
-    version: z.literal(2),
+    version: z.literal([2, 3]),
     phases: z.array(MethodologyPhaseSchema),
     invariants: z.array(z.string()),
     /** та же процедура одним текстовым блоком (зеркало раздела API.md) */
@@ -603,21 +650,43 @@ export function defaultRadialGradient(stops?: Stop[]): RadialGradient {
 }
 
 /**
- * Слой blur по умолчанию (создание тумблером при пустых layers; кнопка
- * «+ слой» копирует существующий слой): радиус 24px, весь блок,
- * маска-растворение книзу (linear 180° α1@0 → α0@100), без заливки.
+ * Маска стандартного затухания — 4 зоны по оси angle (CSS-угол, 180 = сверху
+ * вниз): плато 0 → рампа до 0.5 → рампа до 1 → плато 1. Пять стопов:
+ * α0@0 · α0@start · α0.5@mid · α1@end · α1@100; цвет чёрный, работает альфа.
  */
-export function defaultBlurLayer(): BlurLayer {
+export function fadeMask(angle: number, start: number, mid: number, end: number): LinearGradient {
+    const fade = (pos: number, alpha: number): Stop => ({ id: uid(), pos, color: '#000000', alpha });
+    return {
+        type: 'linear',
+        angle,
+        repeating: false,
+        stops: [
+            fade(0, 0),
+            fade(start, 0),
+            fade(mid, 0.5),
+            fade(end, 1),
+            fade(100, 1),
+        ],
+    };
+}
+
+/**
+ * Слой blur стандарта «два блюра»: весь блок, без заливки, маска — 4 зоны
+ * (fadeMask, сверху вниз). index 0 — нижний (::before): радиус 6 px,
+ * затухание 40 → 55 → 70%. index 1 — верхний (::after): радиус 20 px,
+ * накладывается на половину затухания нижнего — 55 → 70 → 85%.
+ */
+export function defaultBlurLayer(index = 0): BlurLayer {
     return {
         id: uid(),
         visible: true,
-        radius: 24,
+        radius: index === 0 ? 6 : 20,
         background: null,
         gradient: null,
-        mask: defaultLinearGradient(180, [
-            { id: uid(), pos: 0, color: '#000000', alpha: 1 },
-            { id: uid(), pos: 100, color: '#000000', alpha: 0 },
-        ]),
+        mask:
+            index === 0
+                ? fadeMask(180, 40, 55, 70)
+                : fadeMask(180, 55, 70, 85),
         rect: { x: 0, y: 0, w: 100, h: 100 },
     };
 }
@@ -645,10 +714,11 @@ export function defaultBlockState(): BlockState {
         // чистый холст: ни одного демо-слоя — юзер добавляет слои сам
         layers: [],
         mask: { enabled: false, gradient: defaultLinearGradient() },
-        // чистый холст: слоёв blur нет — создаются тумблером/кнопкой «+ слой»
+        // стартовый пример — стандарт «два блюра»: нижний ::before (6 px) и
+        // верхний ::after (20 px), оба с маской из 4 зон; картинку грузит юзер
         blur: {
-            enabled: false,
-            layers: [],
+            enabled: true,
+            layers: [defaultBlurLayer(0), defaultBlurLayer(1)],
             underlay: {
                 enabled: false,
                 rect: { x: 0, y: 0, w: 100, h: 100 },

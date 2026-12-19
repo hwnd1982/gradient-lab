@@ -8,6 +8,7 @@ import type {
     AnalysisTransition,
     BlendMode,
     BlockState,
+    BlurFit,
     BlurRect,
     Gradient,
     GradientTarget,
@@ -167,10 +168,10 @@ function drawMasked(
 
 /**
  * Clamp-to-edge: снапшот, обрамлённый полосами копий краевых пикселей шириной
- * pad — blur за краем блока сэмплит крайний цвет, а не прозрачность (как
+ * pad — blur за краем блока сэмплирует крайний цвет, а не прозрачность (как
  * backdrop root с isolation: isolate в реальном браузере).
  */
-function edgeStretch(snapshot: HTMLCanvasElement, pad: number): HTMLCanvasElement | null {
+export function edgeStretch(snapshot: HTMLCanvasElement, pad: number): HTMLCanvasElement | null {
     if (pad <= 0) return null;
     const W = snapshot.width;
     const H = snapshot.height;
@@ -209,10 +210,15 @@ function edgeStretch(snapshot: HTMLCanvasElement, pad: number): HTMLCanvasElemen
  * заливки — вклад блюра пропорционален локальной альфе маски (progressive
  * blur), под ним просвечивает неразмытый контент, сверху — маскированная
  * заливка. clip-text canvas не умеет — в дифф попадает «цветовая» часть
- * блока.
+ * блока. opts.scale — свой масштаб (по умолчанию длинная сторона ≤ MAX_SIDE);
+ * opts.skipBlur — резкий кадр без blur-слоёв (вход подбора двух блюров).
  */
-function renderBlock(state: BlockState, baseImg: HTMLCanvasElement | null): HTMLCanvasElement {
-    const scale = Math.min(1, MAX_SIDE / Math.max(state.w, state.h));
+export function renderBlock(
+    state: BlockState,
+    baseImg: HTMLCanvasElement | null,
+    opts: { scale?: number; skipBlur?: boolean } = {}
+): HTMLCanvasElement {
+    const scale = opts.scale ?? Math.min(1, MAX_SIDE / Math.max(state.w, state.h));
     const W = Math.max(1, Math.round(state.w * scale));
     const H = Math.max(1, Math.round(state.h * scale));
     const canvas = document.createElement('canvas');
@@ -290,7 +296,8 @@ function renderBlock(state: BlockState, baseImg: HTMLCanvasElement | null): HTML
 
     // blur-слои в DOM-порядке: каждый блюрит ТЕКУЩИЙ композит канваса
     // (слой 1 видит уже заблюренный слой 0 в зоне пересечения — как браузер)
-    const activeBlurLayers = state.blur.enabled ? state.blur.layers.filter((l) => l.visible) : [];
+    const activeBlurLayers =
+        state.blur.enabled && !opts.skipBlur ? state.blur.layers.filter((l) => l.visible) : [];
     for (const blurLayer of activeBlurLayers) {
         const r = blurLayer.rect;
         const rect: RectPx = {
@@ -385,6 +392,26 @@ function renderBlock(state: BlockState, baseImg: HTMLCanvasElement | null): HTML
  * Референс, перепроецированный в систему координат блока — тот же transform,
  * что у overlay сравнения (translate(x, y) scale(s) от центра, object-fit: fill).
  */
+export function projectRefCanvas(
+    state: BlockState,
+    refCanvas: HTMLCanvasElement,
+    W: number,
+    H: number,
+    scale: number
+): HTMLCanvasElement | null {
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    const c = state.compare;
+    ctx.setTransform(1, 0, 0, 1, W / 2 + c.x * scale, H / 2 + c.y * scale);
+    ctx.scale(c.scale, c.scale);
+    ctx.drawImage(refCanvas, -W / 2, -H / 2, W, H);
+    return canvas;
+}
+
+/** Тот же перепроецированный референс пикселями. */
 function projectRef(
     state: BlockState,
     refCanvas: HTMLCanvasElement,
@@ -392,16 +419,9 @@ function projectRef(
     H: number,
     scale: number
 ): ImageData {
-    const canvas = document.createElement('canvas');
-    canvas.width = W;
-    canvas.height = H;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return new ImageData(W, H);
-    const c = state.compare;
-    ctx.setTransform(1, 0, 0, 1, W / 2 + c.x * scale, H / 2 + c.y * scale);
-    ctx.scale(c.scale, c.scale);
-    ctx.drawImage(refCanvas, -W / 2, -H / 2, W, H);
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const canvas = projectRefCanvas(state, refCanvas, W, H, scale);
+    const ctx = canvas?.getContext('2d', { willReadFrequently: true }) ?? null;
+    if (!canvas || !ctx) return new ImageData(W, H);
     return ctx.getImageData(0, 0, W, H);
 }
 
@@ -568,13 +588,14 @@ export interface AnalysisResult {
  * Diff-анализ блока против референса (Perfect Pixel): попиксельная heat-карта,
  * matchPercent (глобальный и в зоне эффекта), профиль вдоль оси активного
  * градиента (или по колонкам/лучам), «ступени» референса, предлагаемые стопы,
- * классификация остатков и вердикт.
+ * классификацию остатков и вердикт. opts.blurFit — готовый подбор двух блюров
+ * (считает lib/blurFit по своему ключу); null — референс без найденного блюра.
  */
 export async function computeAnalysis(
     state: BlockState,
     target: GradientTarget,
     refCanvas: HTMLCanvasElement,
-    opts: { profile?: 'axis' | 'columns' | 'rays' } = {}
+    opts: { profile?: 'axis' | 'columns' | 'rays'; blurFit?: BlurFit | null } = {}
 ): Promise<AnalysisResult> {
     const scale = Math.min(1, MAX_SIDE / Math.max(state.w, state.h));
     const W = Math.max(1, Math.round(state.w * scale));
@@ -904,6 +925,7 @@ export async function computeAnalysis(
             suggestedStops,
             residuals,
             verdict: buildVerdict(residuals, tolerance),
+            blurFit: opts.blurFit ?? null,
             updatedAt: Date.now(),
         },
         diff,

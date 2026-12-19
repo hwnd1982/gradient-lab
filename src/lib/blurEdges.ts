@@ -19,7 +19,7 @@ const EDGE_EPS = 0.01;
 const EDGE_SAMPLES = 5;
 
 /** Кусочно-линейная альфа стопов в позиции pos% (за краями — крайний стоп). */
-function alphaAt(stops: Stop[], pos: number): number {
+export function alphaAt(stops: Stop[], pos: number): number {
     if (stops.length === 0) return 1;
     const sorted = [...stops].sort((a, b) => a.pos - b.pos);
     if (pos <= sorted[0].pos) return sorted[0].alpha;

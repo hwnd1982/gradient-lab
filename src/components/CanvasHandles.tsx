@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent, RefObject } from 'react';
 import { blurRectBox, linearDir, pxToBoxPct, radialCenter } from '../lib/axis';
 import { startPointerDrag } from '../lib/drag';
+import { isFadeMask } from '../lib/blurFade';
+import { fmtNum } from '../lib/color';
 import { readGradient, targetAxisRect } from '../targets';
 import { useLabStore } from '../store';
-import type { BlockState, BlurRect, GradientTarget } from '../types';
 
 interface CanvasHandlesProps {
     stageRef: RefObject<HTMLDivElement | null>;
@@ -14,49 +15,35 @@ function round01(n: number): number {
     return Math.round(n * 10) / 10;
 }
 
-/** Минимальный размер rect-области по каждой оси, % блока. */
-const MIN_RECT_PCT = 1;
+/** Вынос оси за длину градиента: хэндл поворота не совпадает с крайними стопами. */
+const AXIS_EXT = 28;
+/** id клипа границ зон по скруглению блока (CanvasHandles один на холст). */
+const CLIP_ID = 'gl-canvas-handles-clip';
+/** Подписи канонических 4 зон у точек затухания. */
+const FADE_LABELS = ['начало', '½', 'полный'];
 
-/**
- * rect-область активного таргета для контура/переноса/ресайза на канвасе:
- * layer:N — rect слоя, blurMask/blurBg — rect blur-слоя из таргета (при
- * включённом blur), underlay — его rect (при включённом underlay), прочие —
- * null.
- */
-function rectHandleFor(state: BlockState, target: GradientTarget): BlurRect | null {
-    switch (target.kind) {
-        case 'layer':
-            return state.layers[target.index]?.rect ?? null;
-        case 'blurMask':
-        case 'blurBg':
-            return state.blur.enabled ? (state.blur.layers[target.layer]?.rect ?? null) : null;
-        case 'underlay':
-            return state.blur.underlay.enabled ? state.blur.underlay.rect : null;
-        default:
-            return null;
-    }
+/** Углы равны с точностью до полуградуса (mod 360). */
+function sameAngle(a: number, b: number): boolean {
+    const d = Math.abs((((a - b) % 360) + 360) % 360);
+    return d < 0.5 || d > 359.5;
 }
 
 /**
- * Канвас-хэндлы активного таргета поверх стейджа:
- * linear — ось через центр + хэндл угла; radial — крестовина центра,
- * для ellipse+explicit — ромбы радиусов rx/ry. Rect-таргеты (layer:N,
- * blurMask/blurBg, underlay) дополнительно получают контур rect-области
- * с ЧИП-подписью («Слой N» / «Область blur» / «Подложка»): drag внутри
- * контура — перемещение (при ЛЮБОМ rect, включая полный 100%), 4 угла —
- * ресайз (без clamp — область может заходить за края блока; Shift при
- * ресайзе — пропорциональное масштабирование одним коэффициентом от
- * противолежащего угла). Активный таргет ГЛАВНЕЕ блока: пока rect-таргет
- * активен, drag/углы внутри контура не двигают блок — блок доступен через
- * Alt+drag (перенос) / Alt+углы (ресайз) или полями X/Y/W/H инспектора.
- * Ось/центр/радиусы rect-таргетов живут в системе координат их rect
- * (CSS считает градиент от border-box элемента), остальных — от блока.
- * Хэндлы: белый fill, синяя обводка.
+ * Канвас-хэндлы активного таргета поверх стейджа. linear — ось через центр
+ * (drag по линии и за хэндл на конце — поворот), стопы градиента ромбами на
+ * оси (drag вдоль оси — позиция стопа, порядок соседей держится); для маски
+ * blur-слоя стопы ещё и пунктирными границами зон поперёк блока — инструмент
+ * распределения блюра на холсте. radial (легаси) — крестовина центра, для
+ * ellipse+explicit — ромбы радиусов rx/ry. Подбор по макету (analysis.blurFit)
+ * подсвечивает предполагаемые границы активного слоя янтарными линиями.
+ * Хэндлы: белый fill, синяя обводка; Alt/Space делают их прозрачными для
+ * указателя (приоритет блока и пана).
  */
 export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
     const state = useLabStore((s) => s.state);
     const activeTarget = useLabStore((s) => s.activeTarget);
-    const gradient = useLabStore((s) => s.getGradient(activeTarget));
+    const gradient = useLabStore((s) => s.getGradient(s.activeTarget));
+    const fit = useLabStore((s) => s.blurFit?.fit ?? null);
     const update = useLabStore((s) => s.update);
     const pushHistory = useLabStore((s) => s.pushHistory);
     const viewSpace = useLabStore((s) => s.viewSpace);
@@ -84,7 +71,7 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
         };
     }, []);
     // класс интерактивных групп: с Alt — выключены (приоритет блока),
-    // с Space — тоже (пан вью глушиит канвасные драги)
+    // с Space — тоже (пан вью глушит канвасные драги)
     const pe = altDown || viewSpace ? 'pointer-events-none' : 'pointer-events-auto';
 
     const active =
@@ -107,9 +94,6 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
             (activeTarget.kind === 'animFrom' && state.anim.enabled) ||
             (activeTarget.kind === 'animTo' && state.anim.enabled));
 
-    // rect-хэндлы показываются для активного layer/blur/underlay-таргета
-    const handleRect = rectHandleFor(state, activeTarget);
-
     // первый шаг жеста — единственный push в past, дальше transient-обновления
     const beginGesture = () => {
         if (!pushed.current) {
@@ -131,84 +115,18 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
         };
     };
 
-    if (handleRect === null && (!active || !gradient)) return null;
+    if (!active || !gradient) return null;
 
     const b = { x: state.x, y: state.y, w: state.w, h: state.h };
-    // система координат оси активного градиента: rect-таргеты (blur/underlay/
-    // слой с частичным rect) — свой rect (градиент считается от border-box
-    // элемента), остальные — блок
+    // система координат оси активного градиента: rect-таргеты (слой с частичным
+    // rect) — свой rect (градиент считается от border-box элемента), прочие — блок
     const axisRect = targetAxisRect(state, activeTarget);
     const axisBox = axisRect !== undefined ? blurRectBox(axisRect, b) : b;
     const centerX = axisBox.x + axisBox.w / 2;
     const centerY = axisBox.y + axisBox.h / 2;
 
-    // --- rect-область активного таргета: перенос за площадь, ресайз за 4 угла ---
-    // координатное пространство — блок; БЕЗ clamp: rect может заходить за края
-    const onRectPointerDown = (e: ReactPointerEvent) => {
-        if (e.button !== 0 || viewSpace) return; // Space/СКМ — пан вью, жест глушим
-        e.stopPropagation();
-        if (handleRect === null) return;
-        const start = { x: handleRect.x, y: handleRect.y };
-        pushed.current = false;
-        startPointerDrag(e, ({ dx, dy }) => {
-            const k = useLabStore.getState().viewZoom / 100;
-            beginGesture();
-            update(
-                (d) => {
-                    const r = rectHandleFor(d, activeTarget);
-                    if (r === null) return;
-                    r.x = round01(start.x + (dx / k / b.w) * 100);
-                    r.y = round01(start.y + (dy / k / b.h) * 100);
-                },
-                { transient: true }
-            );
-        });
-    };
-
-    const onRectCornerPointerDown = (e: ReactPointerEvent, corner: string) => {
-        if (e.button !== 0 || viewSpace) return;
-        e.stopPropagation();
-        if (handleRect === null) return;
-        const sx = corner.includes('e') ? 1 : -1;
-        const sy = corner.includes('s') ? 1 : -1;
-        const start = { ...handleRect };
-        pushed.current = false;
-        startPointerDrag(e, ({ dx, dy, ev }) => {
-            const k = useLabStore.getState().viewZoom / 100;
-            const dw = ((sx * dx) / k / b.w) * 100;
-            const dh = ((sy * dy) / k / b.h) * 100;
-            let w: number;
-            let h: number;
-            if (ev.shiftKey) {
-                // Shift — пропорциональный ресайз: один коэффициент для w/h
-                // (берём ось с большей относительной тягой), якорь — противолежащий угол
-                const kw = (start.w + dw) / start.w;
-                const kh = (start.h + dh) / start.h;
-                const k = Math.abs(kw - 1) >= Math.abs(kh - 1) ? kw : kh;
-                w = Math.max(MIN_RECT_PCT, round01(start.w * k));
-                h = Math.max(MIN_RECT_PCT, round01(start.h * k));
-            } else {
-                w = Math.max(MIN_RECT_PCT, round01(start.w + dw));
-                h = Math.max(MIN_RECT_PCT, round01(start.h + dh));
-            }
-            beginGesture();
-            update(
-                (d) => {
-                    const r = rectHandleFor(d, activeTarget);
-                    if (r === null) return;
-                    r.w = w;
-                    r.h = h;
-                    // противоположный край фиксирован — при клампе размера сдвигаем этот
-                    r.x = sx < 0 ? round01(start.x + (start.w - w)) : start.x;
-                    r.y = sy < 0 ? round01(start.y + (start.h - h)) : start.y;
-                },
-                { transient: true }
-            );
-        });
-    };
-
     // linear: угол A -> вектор оси (sin A, -cos A) (CSS: 0 = to top, 90 = to right)
-    const onAnglePointerDown = (e: ReactPointerEvent) => {
+    const onRotatePointerDown = (e: ReactPointerEvent) => {
         if (e.button !== 0 || viewSpace) return;
         e.stopPropagation();
         pushed.current = false;
@@ -217,6 +135,7 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
             if (!p) return;
             const vx = p.x - centerX;
             const vy = p.y - centerY;
+            if (Math.hypot(vx, vy) < 12) return; // у центра угол неустойчив
             const deg = (Math.atan2(vx, -vy) * 180) / Math.PI;
             const norm = ((deg % 360) + 360) % 360;
             beginGesture();
@@ -281,39 +200,232 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
         });
     };
 
-    let axisHandles = null;
-    if (active && gradient?.type === 'linear') {
+    let handles = null;
+    if (gradient.type === 'linear') {
         const dir = linearDir(gradient.angle);
-        const len = Math.hypot(axisBox.w, axisBox.h) / 2 + 28;
-        const p1 = { x: centerX - dir.x * len, y: centerY - dir.y * len };
-        const p2 = { x: centerX + dir.x * len, y: centerY + dir.y * len };
-        axisHandles = (
-            <>
-                <line
-                    x1={p1.x}
-                    y1={p1.y}
-                    x2={p2.x}
-                    y2={p2.y}
-                    stroke="rgba(255, 255, 255, 0.55)"
-                    strokeWidth={1}
-                    strokeDasharray="5 4"
-                />
-                <circle cx={p1.x} cy={p1.y} r={3} fill="rgba(255, 255, 255, 0.55)" />
-                <circle cx={centerX} cy={centerY} r={2.5} fill="rgba(255, 255, 255, 0.55)" />
-                <g className={`${pe} cursor-grab touch-none`} onPointerDown={onAnglePointerDown}>
-                    <circle cx={p2.x} cy={p2.y} r={14} fill="transparent" />
-                    <circle
-                        cx={p2.x}
-                        cy={p2.y}
-                        r={5.5}
-                        fill="#fff"
-                        stroke="#3b82f6"
-                        strokeWidth={2}
+        // длина линии градиента CSS: проекция диагонали области на ось
+        const len = Math.abs(axisBox.w * dir.x) + Math.abs(axisBox.h * dir.y);
+        if (len > 0) {
+            const ext = len / 2 + AXIS_EXT;
+            const p1 = { x: centerX - dir.x * ext, y: centerY - dir.y * ext };
+            const p2 = { x: centerX + dir.x * ext, y: centerY + dir.y * ext };
+            const sorted = [...gradient.stops].sort((a, c) => a.pos - c.pos);
+            // каноническая маска 4 зон: крайние стопы — якоря плато, их не двигаем
+            const canonical = activeTarget.kind === 'blurMask' && isFadeMask(gradient);
+            const dragStops = canonical ? sorted.slice(1, 4) : sorted;
+            const at = (pos: number) => ({
+                x: centerX + dir.x * ((pos / 100 - 0.5) * len),
+                y: centerY + dir.y * ((pos / 100 - 0.5) * len),
+            });
+            const stopDrag = (e: ReactPointerEvent, stopId: string) => {
+                if (e.button !== 0 || viewSpace) return;
+                e.stopPropagation();
+                const idx = sorted.findIndex((s) => s.id === stopId);
+                if (idx < 0) return;
+                // соседние стопы держат порядок: двигаемый не пересекает их
+                const lo = idx > 0 ? sorted[idx - 1].pos : 0;
+                const hi = idx < sorted.length - 1 ? sorted[idx + 1].pos : 100;
+                pushed.current = false;
+                startPointerDrag(e, ({ x, y }) => {
+                    const p = stagePoint(x, y);
+                    if (!p) return;
+                    // проекция указателя на ось -> % вдоль оси (0 = начало, 100 = конец)
+                    const t =
+                        (((p.x - centerX) * dir.x + (p.y - centerY) * dir.y) / len) * 100 + 50;
+                    const pos = round01(Math.min(hi, Math.max(lo, t)));
+                    beginGesture();
+                    update(
+                        (d) => {
+                            const g = readGradient(d, activeTarget);
+                            const stop = g?.stops.find((s) => s.id === stopId);
+                            if (stop) stop.pos = pos;
+                        },
+                        { transient: true }
+                    );
+                });
+            };
+
+            // границы зон — поперёк оси, через весь блок (клип по скруглению)
+            const n = { x: -dir.y, y: dir.x };
+            const span = Math.hypot(b.w, b.h) + 2;
+            const radius = Math.min(state.radius, b.w / 2, b.h / 2);
+            // сторона подписи: вправо от оси, у горизонтальной оси — вниз
+            const side =
+                Math.abs(n.x) >= Math.abs(n.y)
+                    ? { x: n.x >= 0 ? 1 : -1, y: 0 }
+                    : { x: 0, y: 1 };
+            const labelPos = (q: { x: number; y: number }, off: number) => ({
+                x: q.x + side.x * off,
+                y: q.y + side.y * off,
+                anchor: side.x < 0 ? ('end' as const) : side.x > 0 ? ('start' as const) : ('middle' as const),
+            });
+            const zoneLines =
+                activeTarget.kind === 'blurMask' ? (
+                    <g clipPath={`url(#${CLIP_ID})`}>
+                        {dragStops.map((stop) => {
+                            const q = at(stop.pos);
+                            return (
+                                <g
+                                    key={stop.id}
+                                    className={`${pe} cursor-move touch-none`}
+                                    onPointerDown={(e) => stopDrag(e, stop.id)}
+                                >
+                                    <line
+                                        x1={q.x - n.x * span}
+                                        y1={q.y - n.y * span}
+                                        x2={q.x + n.x * span}
+                                        y2={q.y + n.y * span}
+                                        stroke="transparent"
+                                        strokeWidth={10}
+                                    />
+                                    <line
+                                        x1={q.x - n.x * span}
+                                        y1={q.y - n.y * span}
+                                        x2={q.x + n.x * span}
+                                        y2={q.y + n.y * span}
+                                        stroke="rgba(255, 255, 255, 0.6)"
+                                        strokeWidth={1}
+                                        strokeDasharray="4 4"
+                                    />
+                                </g>
+                            );
+                        })}
+                    </g>
+                ) : null;
+
+            // предполагаемые границы активного слоя по макету (analysis.blurFit) —
+            // только когда ось слоя совпадает с осью анализа
+            const fitAngle = fit?.angle ?? null;
+            const fitLayer =
+                fit !== null && activeTarget.kind === 'blurMask'
+                    ? (fit.layers[activeTarget.layer] ?? null)
+                    : null;
+            const fitGuides =
+                fitLayer !== null && fitAngle !== null && sameAngle(gradient.angle, fitAngle) ? (
+                    <g clipPath={`url(#${CLIP_ID})`} className="pointer-events-none">
+                        {[fitLayer.start, fitLayer.mid, fitLayer.end].map((pos, i) => {
+                            const q = at(pos);
+                            // подпись макета — с противоположной стороны оси, чтобы не липнуть к подписям точек
+                            const fq = labelPos(q, -14);
+                            const fitAnchor = side.x < 0 ? 'start' : side.x > 0 ? 'end' : 'middle';
+                            return (
+                                <g key={i}>
+                                    <line
+                                        x1={q.x - n.x * span}
+                                        y1={q.y - n.y * span}
+                                        x2={q.x + n.x * span}
+                                        y2={q.y + n.y * span}
+                                        stroke="#f59e0b"
+                                        strokeWidth={1}
+                                        strokeDasharray="2 4"
+                                    />
+                                    <text
+                                        x={fq.x}
+                                        y={fq.y}
+                                        textAnchor={fitAnchor}
+                                        dominantBaseline="central"
+                                        fontSize={10}
+                                        paintOrder="stroke"
+                                        stroke="rgba(0, 0, 0, 0.6)"
+                                        strokeWidth={3}
+                                        fill="#f59e0b"
+                                    >
+                                        {`макет ${fmtNum(pos)}%`}
+                                    </text>
+                                </g>
+                            );
+                        })}
+                    </g>
+                ) : null;
+
+            handles = (
+                <>
+                    <defs>
+                        <clipPath id={CLIP_ID}>
+                            <rect x={b.x} y={b.y} width={b.w} height={b.h} rx={radius} />
+                        </clipPath>
+                    </defs>
+                    {fitGuides}
+                    {zoneLines}
+                    <line
+                        x1={p1.x}
+                        y1={p1.y}
+                        x2={p2.x}
+                        y2={p2.y}
+                        stroke="rgba(255, 255, 255, 0.55)"
+                        strokeWidth={1}
+                        strokeDasharray="5 4"
                     />
-                </g>
-            </>
-        );
-    } else if (active && gradient?.type === 'radial') {
+                    {/* сама линия — тоже поворот: тянешь в любом месте */}
+                    <g className={`${pe} cursor-grab touch-none`} onPointerDown={onRotatePointerDown}>
+                        <line
+                            x1={p1.x}
+                            y1={p1.y}
+                            x2={p2.x}
+                            y2={p2.y}
+                            stroke="transparent"
+                            strokeWidth={14}
+                        />
+                        <circle cx={p2.x} cy={p2.y} r={14} fill="transparent" />
+                        <circle
+                            cx={p2.x}
+                            cy={p2.y}
+                            r={5.5}
+                            fill="#fff"
+                            stroke="#3b82f6"
+                            strokeWidth={2}
+                        />
+                    </g>
+                    <circle cx={centerX} cy={centerY} r={2.5} fill="rgba(255, 255, 255, 0.55)" />
+                    {/* точки затухания: ромбы на оси; подписи — у канонических 4 зон */}
+                    {dragStops.map((stop, i) => {
+                        const q = at(stop.pos);
+                        const lp = labelPos(q, 14);
+                        return (
+                            <g
+                                key={stop.id}
+                                className={`${pe} cursor-move touch-none`}
+                                onPointerDown={(e) => stopDrag(e, stop.id)}
+                            >
+                                <rect
+                                    x={q.x - 9}
+                                    y={q.y - 9}
+                                    width={18}
+                                    height={18}
+                                    fill="transparent"
+                                />
+                                <rect
+                                    x={q.x - 4.5}
+                                    y={q.y - 4.5}
+                                    width={9}
+                                    height={9}
+                                    fill="#fff"
+                                    stroke="#3b82f6"
+                                    strokeWidth={2}
+                                    transform={`rotate(45 ${q.x} ${q.y})`}
+                                />
+                                <text
+                                    x={lp.x}
+                                    y={lp.y}
+                                    textAnchor={lp.anchor}
+                                    dominantBaseline="central"
+                                    fontSize={10}
+                                    paintOrder="stroke"
+                                    stroke="rgba(0, 0, 0, 0.6)"
+                                    strokeWidth={3}
+                                    fill="#fff"
+                                >
+                                    {canonical
+                                        ? (FADE_LABELS[i] ?? fmtNum(stop.pos))
+                                        : `${fmtNum(stop.pos)}%`}
+                                </text>
+                            </g>
+                        );
+                    })}
+                </>
+            );
+        }
+    } else {
         const c = radialCenter(gradient.cx, gradient.cy, axisBox);
         const px = c.x;
         const py = c.y;
@@ -321,7 +433,7 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
         const hy = py + (gradient.ry / 100) * axisBox.h;
         const explicit = gradient.shape === 'ellipse' && gradient.size === 'explicit';
 
-        axisHandles = (
+        handles = (
             <>
                 <line
                     x1={px - 11}
@@ -403,101 +515,11 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
         );
     }
 
-    let rectHandles = null;
-    if (handleRect !== null) {
-        const r = handleRect;
-        const rp = {
-            x: b.x + (r.x / 100) * b.w,
-            y: b.y + (r.y / 100) * b.h,
-            w: (r.w / 100) * b.w,
-            h: (r.h / 100) * b.h,
-        };
-        // чип-подпись таргета: что сейчас таскаем
-        const label =
-            activeTarget.kind === 'layer'
-                ? `Слой ${activeTarget.index + 1}`
-                : activeTarget.kind === 'underlay'
-                  ? 'Подложка'
-                  : activeTarget.kind === 'blurMask' || activeTarget.kind === 'blurBg'
-                    ? `Область blur ${activeTarget.layer + 1}`
-                    : 'Область blur';
-        const chipW = label.length * 6 + 14;
-        // над верхней гранью; если контур прижат к верху стейджа — внутрь контура
-        const chipY = rp.y >= 26 ? rp.y - 21 : rp.y + 5;
-        rectHandles = (
-            <g className={`${pe} cursor-grab touch-none`} onPointerDown={onRectPointerDown}>
-                {/* внутренняя зона переноса — при ЛЮБОМ rect, включая полный:
-                    активный таргет главнее блока (блок — через Alt) */}
-                <rect x={rp.x} y={rp.y} width={rp.w} height={rp.h} fill="transparent" />
-                <rect
-                    x={rp.x}
-                    y={rp.y}
-                    width={rp.w}
-                    height={rp.h}
-                    fill="none"
-                    stroke="#3b82f6"
-                    strokeWidth={1.5}
-                    strokeDasharray="5 4"
-                    className="pointer-events-none"
-                />
-                {(
-                    [
-                        ['nw', rp.x, rp.y, 'nwse-resize'],
-                        ['ne', rp.x + rp.w, rp.y, 'nesw-resize'],
-                        ['sw', rp.x, rp.y + rp.h, 'nesw-resize'],
-                        ['se', rp.x + rp.w, rp.y + rp.h, 'nwse-resize'],
-                    ] as const
-                ).map(([corner, cx, cy, cursor]) => (
-                    <g
-                        key={corner}
-                        className={`${pe} ${cursor} touch-none`}
-                        onPointerDown={(e) => onRectCornerPointerDown(e, corner)}
-                    >
-                        <rect x={cx - 9} y={cy - 9} width={18} height={18} fill="transparent" />
-                        <rect
-                            x={cx - 4.5}
-                            y={cy - 4.5}
-                            width={9}
-                            height={9}
-                            fill="#fff"
-                            stroke="#3b82f6"
-                            strokeWidth={2}
-                        />
-                    </g>
-                ))}
-                {/* чип-подпись: ЧТО сейчас таскаешь; у верхней грани, а если
-                    контур у самого верха стейджа — внутри контура */}
-                <g className="pointer-events-none">
-                    <rect
-                        x={rp.x + rp.w / 2 - chipW / 2}
-                        y={chipY}
-                        width={chipW}
-                        height={16}
-                        rx={4}
-                        fill="#7c6cff"
-                    />
-                    <text
-                        x={rp.x + rp.w / 2}
-                        y={chipY + 8}
-                        textAnchor="middle"
-                        dominantBaseline="central"
-                        fontSize={10}
-                        fill="#fff"
-                    >
-                        {label}
-                    </text>
-                </g>
-            </g>
-        );
-    }
-
-    // z-[35]: выше угловых хэндлов блока (z-30) — при совпадении углов
-    // побеждает активный таргет (Alt делает хэндлы прозрачными для блока);
-    // ниже попапов/плашек z-40; корень pointer-events-none
+    // z-[35]: выше угловых хэндлов блока (z-30); ниже попапов/плашек z-40;
+    // корень pointer-events-none
     return (
         <svg className="pointer-events-none absolute inset-0 z-[35] h-full w-full overflow-visible">
-            {rectHandles}
-            {axisHandles}
+            {handles}
         </svg>
     );
 }

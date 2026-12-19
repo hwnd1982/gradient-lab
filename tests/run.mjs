@@ -19,6 +19,7 @@ const FILES = [
     './sweep-path.test.mjs',
     './gray-compare.test.mjs',
     './blur-layers.test.mjs',
+    './blur-fit.test.mjs',
 ];
 
 let total = 0;

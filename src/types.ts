@@ -26,6 +26,8 @@ export type {
     AnalysisSuggestedStop,
     AnalysisResidual,
     Analysis,
+    BlurFitLayer,
+    BlurFit,
     MethodologyPhase,
     Methodology,
     Warning,

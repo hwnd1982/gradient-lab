@@ -109,7 +109,6 @@ function PresetPreview({ apply }: { apply: Partial<BlockState> }) {
 export function PresetDrawer({ onClose }: PresetDrawerProps) {
     const [tab, setTab] = useState<DrawerTab>('builtin');
     const update = useLabStore((s) => s.update);
-    const setActiveTarget = useLabStore((s) => s.setActiveTarget);
     const [userPresets, setUserPresets] = useState<UserPreset[]>(() => loadUserPresets());
     const [filePresets, setFilePresets] = useState<FilePreset[]>([]);
     const [name, setName] = useState('');
@@ -141,9 +140,8 @@ export function PresetDrawer({ onClose }: PresetDrawerProps) {
         update((d) => {
             mergePresetInto(d, apply);
         });
-        if (apply.layers !== undefined) {
-            setActiveTarget({ kind: 'layer', index: 0 });
-        }
+        // активный на холсте слой — по-прежнему слой открытой вкладки
+        useLabStore.getState().resyncTabTarget();
         useLabStore.getState().zoomFit();
     };
 

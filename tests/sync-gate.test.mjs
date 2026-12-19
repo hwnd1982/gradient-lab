@@ -94,13 +94,18 @@ const aBlur = mkAnalysis({
     residuals: [{ pos: 50, err: 44, kind: 'blur' }],
 });
 
+// дефолт для «все остатки в blur-зоне, подбора нет» (правило 5) — журнальные правила молчат
+const aBlurDefault =
+    'Остатки в blur-зоне, а подбора нет: нужен резкий кадр в base.image и совпадение кадров (F0/F1)';
+
 check(
-    'hint 1: 3 записи радиуса, все дельты <0.5 → плато/F3',
+    'hint 1: 3 записи радиуса, все дельты <0.5 → плато: границы/радиусы берёт blurFit (F2)',
     computeHint(aBlur, [
         entry(['blur.radius'], 97.0, 97.2),
         entry(['blur.radius'], 97.2, 97.3),
         entry(['blur.radius'], 97.3, 97.1),
-    ]).startsWith('Blur-ручка на плато (F2 exit)')
+    ]) ===
+        'Радиус на плато — границы и радиусы двух блюров берёт analysis.blurFit (F2): примени подбор PUT-ом, форму доводи точками маски (F3)'
 );
 check(
     'hint 1н: дельта ≥0.5 — не плато, blur-маркер живёт → нейтральный sweep-совет',
@@ -202,7 +207,7 @@ check(
             entry(['mask.gradient.stops'], 95.1, 95.2),
         ],
         { state: stopState, target: { kind: 'mask' }, selectedStopId: null }
-    ) === 'Крути blur.radius и форму blur.mask'
+    ) === aBlurDefault
 );
 check(
     'hint 2сн: активный таргет другого семейства — префикс не резолвится',
@@ -218,7 +223,7 @@ check(
             target: { kind: 'blurBg' },
             selectedStopId: stopState.mask.gradient.stops[1].id,
         }
-    ) === 'Крути blur.radius и форму blur.mask'
+    ) === aBlurDefault
 );
 check(
     'hint 2н: правки разных полей — правила журнала молчат',
@@ -226,7 +231,7 @@ check(
         entry(['mask.gradient.angle'], 90.0, 94.0),
         entry(['mask.gradient.angle'], 94.0, 95.1),
         entry(['layers.0.opacity'], 95.1, 95.2),
-    ]) === 'Крути blur.radius и форму blur.mask'
+    ]) === aBlurDefault
 );
 check(
     'hint 1н: null-метрика в кортеже не доказывает плато',
@@ -234,7 +239,7 @@ check(
         entry(['blur.radius'], 97.0, 97.2),
         entry(['blur.radius'], null, null),
         entry(['blur.radius'], 97.3, 97.1),
-    ]) === 'Крути blur.radius и форму blur.mask'
+    ]) === aBlurDefault
 );
 check(
     'hint 1н: журнал не про радиус',
@@ -242,10 +247,10 @@ check(
         entry(['blur.mask'], 97.2, 97.3),
         entry(['blur.mask'], 97.3, 97.1),
         entry(['blur.gradient'], 97.1, 97.0),
-    ]) === 'Крути blur.radius и форму blur.mask'
+    ]) === aBlurDefault
 );
 check(
-    'hint sweep-плато: кромки → F1',
+    'hint sweep-плато: кромки → F0/F1',
     computeHint(
         mkAnalysis({
             verdict:
@@ -253,10 +258,10 @@ check(
             residuals: [{ pos: 2.4, err: 71, kind: 'edge' }],
         }),
         []
-    ) === 'Остатки кромочные — альфа не поможет; проверь blur.rect/кадры (F1) или стоп'
+    ) === 'Остатки кромочные — альфа не поможет; проверь совпадение кадров и ось затухания (F0/F1)'
 );
 check(
-    'hint 3 кромки: уровень → suggestedStops к <target>',
+    'hint 3 кромки: уровень → затемнение (F4) или suggestedStops к <target>',
     computeHint(
         mkAnalysis({
             verdict:
@@ -265,13 +270,34 @@ check(
             target: 'blurBg',
         }),
         []
-    ) === 'Примени suggestedStops к blurBg (F4)'
+    ) === 'Остатки уровня — проверь затемнение (F4: mean-сдвиг base vs ref) или примени suggestedStops к blurBg'
 );
 check(
     'hint 3н: «уровень 2» в статистике blur-вердикта не триггерит',
-    computeHint(aBlur, []) === 'Крути blur.radius и форму blur.mask'
+    computeHint(aBlur, []) === aBlurDefault
 );
-check('hint 4 уровень: все kind=blur', computeHint(aBlur, []) === 'Крути blur.radius и форму blur.mask');
+check('hint 4 уровень: все kind=blur', computeHint(aBlur, []) === aBlurDefault);
+check(
+    'hint 4 blur-зона с подбором: границы/радиусы blurFit → PUT (F2), точки маски (F3)',
+    computeHint(
+        mkAnalysis({
+            verdict: aBlur.verdict,
+            residuals: [{ pos: 50, err: 44, kind: 'blur' }],
+            blurFit: {
+                angle: 180,
+                layers: [
+                    { start: 40, mid: 55, end: 70, linearity: 'linear', skew: 0, radius: 6 },
+                    { start: 55, mid: 70, end: 85, linearity: 'linear', skew: 0, radius: 20 },
+                ],
+                radiusRatio: 3.33,
+                confidence: 0.98,
+                verdict: 'x',
+            },
+        }),
+        []
+    ) ===
+        'Остатки в blur-зоне — сверь с подбором: 1-й блюр с 40% (радиус 6px), 2-й с 55% (радиус 20px); применяй PUT (F2), доводи точками маски (F3)'
+);
 check(
     'hint 5 все-blur: дефолт → /api/methodology',
     computeHint(

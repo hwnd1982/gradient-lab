@@ -17,6 +17,7 @@ import {
 } from './lib/agentTransport';
 import { apiUrl } from './lib/apiUrl';
 import { computeAnalysis } from './lib/analysis';
+import { blurFitKey, computeBlurFit } from './lib/blurFit';
 import { pollDelayMs } from './lib/backoff';
 import { computeHint } from './lib/hint';
 import { getCanvas, getImage } from './lib/imageCache';
@@ -27,9 +28,16 @@ import { decodeState, encodeState } from './lib/shareUrl';
 import { validateStart } from './lib/validate';
 import { BlockStateSchema, SweepReqSchema, defaultBlockState } from './schema';
 import { readGradient, targetFromString, targetToKey } from './targets';
-import { sameTarget, useLabStore } from './store';
+import { fallbackAnalysisTarget, sameTarget, useLabStore } from './store';
 import { hasAssetRefs } from '../shared/assets';
-import type { Analysis, BlockState, GradientTarget, SweepPoint, SweepRequest } from './types';
+import type {
+    Analysis,
+    BlurFit,
+    BlockState,
+    GradientTarget,
+    SweepPoint,
+    SweepRequest,
+} from './types';
 
 /** Вставка картинки из буфера (Ctrl+V) как референса сравнения. */
 function usePasteImage() {
@@ -734,12 +742,16 @@ function useJournalSync() {
 }
 
 /**
- * Diff-анализ против референса: пересчёт с debounce ~500ms при изменении стейта,
- * активного таргета, режим профиля или агентского override (профиль считается
+ * Анализ против референса: пересчёт с debounce ~500ms при изменении стейта,
+ * активного таргета, режима профиля или агентского override (профиль считается
  * по его оси; при columns ступени/стопы — по P60 яркости колонок, при rays —
- * медиана 16 лучей radial-таргета). Результат кладётся в стор (панель «Анализ»
- * + heat-оверлей); ещё уходит на сервер через POST /api/analysis (транспорт;
- * в dev — /api/__analysis) — агент читает его как GET /api/analysis.
+ * медиана 16 лучей radial-таргета). Считается всегда, когда есть референс:
+ * у активного таргета нет градиента — берётся маска первого блюра или база
+ * (попиксельный дифф от таргета не зависит). Вместе с диффом — подбор двух
+ * блюров (analysis.blurFit, lib/blurFit). Результат кладётся в стор (панель
+ * «Макет» + heat-оверлей + направляющие на холсте); ещё уходит на сервер
+ * через POST /api/analysis (транспорт; в dev — /api/__analysis) — агент читает
+ * его как GET /api/analysis.
  */
 function useAnalysisSync() {
     const setAnalysis = useLabStore((s) => s.setAnalysis);
@@ -775,7 +787,17 @@ function useAnalysisSync() {
 
         const run = async () => {
             const st = useLabStore.getState();
-            const target = st.analysisTarget ?? st.activeTarget;
+            // таргет анализа: агентский override приоритетнее UI; иначе — активный
+            // таргет вкладки, а у него нет градиента (пустой слот затемнения, слой
+            // за диапазоном) — маска первого блюра, иначе база. Попиксельный дифф
+            // и подбор блюров не зависят от таргета: ручной анализ не глохнет из-за
+            // «висячего» таргета (раньше глох с маркером «нет градиента», агент
+            // со своим ?target= работал)
+            const uiTarget =
+                readGradient(st.state, st.activeTarget) !== null
+                    ? st.activeTarget
+                    : fallbackAnalysisTarget(st.state);
+            const target = st.analysisTarget ?? uiTarget;
             if (st.state.compare.refImage === null) {
                 // референса нет: агентский запрос таргета закрываем маркером
                 // blocked — агент отличает «нет референса» от «вкладка закрыта»
@@ -789,9 +811,9 @@ function useAnalysisSync() {
                 return;
             }
             if (readGradient(st.state, target) === null) {
-                // у таргета нет градиента (слой за диапазоном, blurMask без
-                // маски, плоский цвет у blurBg/underlay) — честный маркер
-                // вместо фиктивного анализа по оси чужого градиента
+                // у ЗАПРОЩЕННОГО АГЕНТОМ таргета нет градиента (слой за
+                // диапазоном, маска не задана) — честный маркер вместо
+                // фиктивного анализа по оси чужого градиента
                 setAnalysis(null);
                 setAnalysisMarker('gradientMissing');
                 postMarker({ target: targetToKey(target), gradientMissing: true });
@@ -799,8 +821,20 @@ function useAnalysisSync() {
             }
             try {
                 const refCanvas = await getCanvas(st.state.compare.refImage);
+                // подбор двух блюров — по своему ключу (резкий кадр, референс, его
+                // трансформ, ось): правки радиусов и стопов маски его не пересчитывают
+                const fitKey = blurFitKey(st.state);
+                let blurFit: BlurFit | null = null;
+                const cached = useLabStore.getState().blurFit;
+                if (cached !== null && cached.key === fitKey) {
+                    blurFit = cached.fit;
+                } else {
+                    blurFit = await computeBlurFit(st.state, refCanvas).catch(() => null);
+                    useLabStore.getState().setBlurFit(fitKey, blurFit);
+                }
                 const { data, diff } = await computeAnalysis(st.state, target, refCanvas, {
                     profile: st.analysisProfile,
+                    blurFit,
                 });
                 // стейт, таргет или режим успели измениться за время загрузки —
                 // результат устарел, новый тик уже взведён изменением
@@ -813,7 +847,7 @@ function useAnalysisSync() {
                 ) {
                     return;
                 }
-                // «движение к точке» (методика v2): подсказка перехода фазы по
+                // «движение к точке» (методика v3): подсказка перехода фазы по
                 // фактам анализа + хвоста журнала — уходит и в UI, и агенту;
                 // контекст редактора резолвит журнальные α-стопы (префиксы
                 // семейств) в конкретный stops[i].alpha выбранного стопа
@@ -1227,7 +1261,7 @@ export default function App() {
             <header className="flex h-12 shrink-0 items-center gap-3 border-b border-lab-border bg-lab-panel px-4">
                 <span className="text-sm font-semibold">Gradient Lab</span>
                 <span className="hidden text-xs text-lab-muted md:inline">
-                    песочница градиентов и масок
+                    подбор динамического блюра по макету
                 </span>
                 <div className="ml-auto flex items-center gap-2">
                     {!import.meta.env.DEV && (
@@ -1313,8 +1347,9 @@ export default function App() {
             {codeOpen && <CodePanel />}
             <footer className="flex h-7 shrink-0 items-center overflow-hidden border-t border-lab-border bg-lab-panel px-4 text-[10px] text-lab-muted">
                 <span className="truncate">
-                    Ctrl+Z — отмена · Delete — удалить стоп · \ — A/B референса · Ctrl+колесо — зум
-                    · тяни пустое место — пан · Space/СКМ — пан · Alt+тяни — блок/фон стейджа
+                    Ctrl+Z — отмена · Delete — удалить стоп · линия на холсте — поворот оси · ромбы и
+                    пунктир — точки затухания блюра · \ — A/B референса · Ctrl+колесо — зум · тяни
+                    пустое место — пан · Space/СКМ — пан · Alt+тяни — блок/фон стейджа
                 </span>
             </footer>
         </div>

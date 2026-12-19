@@ -49,7 +49,9 @@ export function CompareOverlay({ stageRef }: CompareOverlayProps) {
         c.getContext('2d')?.drawImage(analysisDiff, 0, 0);
     }, [analysisDiff]);
 
-    // A/B: удержание Backslash временно прячет overlay, отпускание возвращает
+    // A/B: удержание Backslash временно прячет overlay, отпускание возвращает.
+    // Окно потеряло фокус при зажатой клавише (keyup не придёт) — возвращаем
+    // показ, иначе оверлей оставался скрытым навсегда
     useEffect(() => {
         const down = (e: KeyboardEvent) => {
             if (e.code === 'Backslash' || e.key === '\\') setHiddenByKey(true);
@@ -57,11 +59,14 @@ export function CompareOverlay({ stageRef }: CompareOverlayProps) {
         const up = (e: KeyboardEvent) => {
             if (e.code === 'Backslash' || e.key === '\\') setHiddenByKey(false);
         };
+        const reset = () => setHiddenByKey(false);
         window.addEventListener('keydown', down);
         window.addEventListener('keyup', up);
+        window.addEventListener('blur', reset);
         return () => {
             window.removeEventListener('keydown', down);
             window.removeEventListener('keyup', up);
+            window.removeEventListener('blur', reset);
         };
     }, []);
 

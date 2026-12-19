@@ -11,7 +11,7 @@ interface BlockBoxProps {
 /** Фаза цикла проигрывания анимации маски. */
 type AnimPhase = 'from' | 'to';
 
-/** Визуал блока: base (цвет/img + вуаль градиента) -> градиентные слои -> underlay -> blur-слои (как в экспорте); clip-text вместо base. */
+/** Визуал блока: base (цвет/img + вуаль градиента) -> затемнение (псевдоэлементы обёртки) -> underlay -> два блюра (::before, ::after); clip-text вместо base. */
 export function BlockBox({ onPointerDown }: BlockBoxProps) {
     const state = useLabStore((s) => s.state);
     const animPlaying = useLabStore((s) => s.animPlaying);

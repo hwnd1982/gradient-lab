@@ -5,7 +5,8 @@
  * ядро возвращает те же границы, линейность и радиусы. Порядок оценки —
  * сверху вниз: граница 1-го (начало расхождения), его радиус по чистой
  * полосе, ниже граница 2-го и его радиус, затем линейность затухания.
- * Размытие — сепарабельный гауссиан σ = r/2 (как CSS blur(r)).
+ * Размытие — сепарабельный гауссиан σ = r: параметр CSS blur(r) — стандартное
+ * отклонение (замер по канвасу Chromium: σ ≈ 1.05–1.1·r), не половина его.
  * Импорт TS — jiti (см. tests/run.mjs).
  */
 import { createJiti } from 'jiti';
@@ -39,11 +40,11 @@ function frame(w, h) {
     return { w, h, data: new Float32Array(w * h) };
 }
 
-// гауссиан σ = r/2, сепарабельно, clamp-to-edge по границам кадра
+// гауссиан σ = r (смысл CSS blur(r)), сепарабельно, clamp-to-edge по границам кадра
 function blurJs(radius, src) {
     if (radius <= 0) return src;
     const { w, h } = src;
-    const sigma = radius / 2;
+    const sigma = radius;
     const rad = Math.max(1, Math.ceil(sigma * 3));
     const kernel = new Float64Array(rad * 2 + 1);
     let ks = 0;
@@ -78,12 +79,14 @@ function blurJs(radius, src) {
     return { w, h, data: out };
 }
 
-// рампа (a, 0) → (b, 0.5) → (c, 1)
-function ramp(pos, a, b, c) {
-    if (pos <= a) return 0;
-    if (pos >= c) return 1;
-    if (pos <= b) return b === a ? 0.5 : (0.5 * (pos - a)) / (b - a);
-    return c === b ? 1 : 0.5 + (0.5 * (pos - b)) / (c - b);
+// прозрачность слоя в позиции pos: кусочно-линейно через три точки
+// (a, α1) → (b, α2) → (c, α3); α по умолчанию — дефолт «4 зоны» 0 / 0.5 / 1
+function fade(pos, l) {
+    const al = l.alphas ?? [0, 0.5, 1];
+    if (pos <= l.a) return al[0];
+    if (pos >= l.c) return al[2];
+    if (pos <= l.b) return l.b === l.a ? al[1] : al[0] + (al[1] - al[0]) * ((pos - l.a) / (l.b - l.a));
+    return l.c === l.b ? al[2] : al[1] + (al[2] - al[1]) * ((pos - l.b) / (l.c - l.b));
 }
 
 // фото-подобная текстура: пятна разных масштабов + лёгкое зерно. Белый шум не
@@ -140,8 +143,8 @@ function makeCase({ W = 160, H = 200, layers, darken = 24, noise = 1.2, gain = 0
         const B12 = l2 ? blurJs(l2.r, B1) : B1;
         for (let y = 0; y < H; y++) {
             const pos = (y / (H - 1)) * 100;
-            const m1 = ramp(pos, l1.a, l1.b, l1.c);
-            const m2 = l2 ? ramp(pos, l2.a, l2.b, l2.c) : 0;
+            const m1 = fade(pos, l1);
+            const m2 = l2 ? fade(pos, l2) : 0;
             const bias = (darken * pos) / 100;
             for (let x = 0; x < W; x++) {
                 const pi = (y + PAD) * w + x + PAD;
@@ -172,6 +175,29 @@ function run(name, opts, expect) {
     check(`${name}: анализ вернул результат`, fit !== null);
     if (fit === null) return;
     check(`${name}: число слоёв ${fit.layers.length}`, fit.layers.length === expect.layers, `ожидалось ${expect.layers} → ${fit.verdict}`);
+    // точки — та же структура, что границы: по три, позиции = start / mid / end
+    check(
+        `${name}: точки start/mid/end с прозрачностью`,
+        fit.layers.every(
+            (l) =>
+                (l.points ?? []).length === 3 &&
+                l.points[0].pos === l.start &&
+                l.points[1].pos === l.mid &&
+                l.points[2].pos === l.end &&
+                l.points.every((p) => p.alpha >= 0 && p.alpha <= 1)
+        ),
+        fit.verdict
+    );
+    // прозрачность точек — из макета (expect.alphas[i][k]; undefined — не проверять)
+    if (expect.alphas !== undefined) {
+        fit.layers.forEach((l, i) => {
+            (expect.alphas[i] ?? []).forEach((a, k) => {
+                if (a === undefined) return;
+                const p = l.points[k];
+                check(`${name}: блюр ${i + 1} точка ${k + 1} прозрачность ${p.alpha}`, near(p.alpha, a, 0.06), `ожидалось ~${a}`);
+            });
+        });
+    }
     fit.layers.forEach((l, i) => {
         const e = expect.zones[i];
         if (!e) return;
@@ -199,7 +225,43 @@ const lin = (a, c) => [a, (a + c) / 2, c];
 run(
     'стандарт: 6px 40–70 + 20px 55–85',
     { layers: [{ r: 6, a: 40, b: 55, c: 70 }, { r: 20, a: 55, b: 70, c: 85 }] },
-    { layers: 2, zones: [lin(40, 70), lin(55, 85)], radius: [6, 20], linear: ['linear', 'linear'], ratio: 20 / 6 }
+    {
+        layers: 2,
+        zones: [lin(40, 70), lin(55, 85)],
+        radius: [6, 20],
+        linear: ['linear', 'linear'],
+        ratio: 20 / 6,
+        alphas: [
+            [0, 0.5, 1],
+            [0, 0.5, 1],
+        ],
+    }
+);
+run(
+    'прозрачность по макету: нижний 0.1 → 0.4 → 0.75, верхний 0 → 0.6 → 0.9',
+    {
+        layers: [
+            { r: 6, a: 40, b: 55, c: 70, alphas: [0.1, 0.4, 0.75] },
+            { r: 20, a: 55, b: 70, c: 85, alphas: [0, 0.6, 0.9] },
+        ],
+    },
+    {
+        layers: 2,
+        zones: [lin(40, 70), lin(55, 85)],
+        radius: [6, 20],
+        // верхний 0 → 0.6 → 0.9 на равных отрезках — излом: первый отрезок вдвое круче
+        linear: ['linear', 'ease-out'],
+        ratio: 20 / 6,
+        alphas: [
+            [0.1, 0.4, 0.75],
+            [0, 0.6, 0.9],
+        ],
+    }
+);
+run(
+    'блюр постоянной прозрачности 0.6 (6px, без затухания)',
+    { layers: [{ r: 6, a: 0, b: 0, c: 0, alphas: [0.6, 0.6, 0.6] }] },
+    { layers: 1, zones: [[0, 0, 0]], radius: [6], linear: ['linear'], alphas: [[undefined, undefined, 0.6]] }
 );
 run(
     'нижний с быстрым стартом (40 → 46 → 70)',

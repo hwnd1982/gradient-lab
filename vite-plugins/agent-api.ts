@@ -242,7 +242,7 @@ export function agentApi(): Plugin {
             return;
         }
 
-        // методика подгонки v2 — из одного места (src/lib/methodology.ts);
+        // методика подгонки v3 — из одного места (src/lib/methodology.ts);
         // тот же ответ отдаёт lab-sync (/api/methodology), стейт сервера не нужен
         if (method === 'GET' && url.split('?')[0] === '/methodology') {
             sendJson(res, 200, METHODOLOGY);

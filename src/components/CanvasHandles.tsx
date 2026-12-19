@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent, RefObject } from 'react';
 import { blurRectBox, linearDir, pxToBoxPct, radialCenter } from '../lib/axis';
 import { startPointerDrag } from '../lib/drag';
-import { isFadeMask } from '../lib/blurFade';
+import { fadePointsFromMask } from '../lib/blurFade';
 import { fmtNum } from '../lib/color';
 import { readGradient, targetAxisRect } from '../targets';
+import { fitLayerPoints } from '../schema';
 import { useLabStore } from '../store';
 
 interface CanvasHandlesProps {
@@ -19,8 +20,8 @@ function round01(n: number): number {
 const AXIS_EXT = 28;
 /** id клипа границ зон по скруглению блока (CanvasHandles один на холст). */
 const CLIP_ID = 'gl-canvas-handles-clip';
-/** Подписи канонических 4 зон у точек затухания. */
-const FADE_LABELS = ['начало', '½', 'полный'];
+/** Shift+drag точки затухания поперёк оси на столько px стейджа — прозрачность 0 → 1. */
+const ALPHA_DRAG_PX = 160;
 
 /** Углы равны с точностью до полуградуса (mod 360). */
 function sameAngle(a: number, b: number): boolean {
@@ -32,10 +33,12 @@ function sameAngle(a: number, b: number): boolean {
  * Канвас-хэндлы активного таргета поверх стейджа. linear — ось через центр
  * (drag по линии и за хэндл на конце — поворот), стопы градиента ромбами на
  * оси (drag вдоль оси — позиция стопа, порядок соседей держится); для маски
- * blur-слоя стопы ещё и пунктирными границами зон поперёк блока — инструмент
- * распределения блюра на холсте. radial (легаси) — крестовина центра, для
- * ellipse+explicit — ромбы радиусов rx/ry. Подбор по макету (analysis.blurFit)
- * подсвечивает предполагаемые границы активного слоя янтарными линиями.
+ * blur-слоя — точки затухания (якоря плато стоят на месте) ещё и пунктирными
+ * границами зон поперёк блока, в подписи позиция и прозрачность, Shift+drag
+ * поперёк оси — прозрачность точки: инструмент распределения блюра на
+ * холсте. radial (легаси) — крестовина центра, для ellipse+explicit — ромбы
+ * радиусов rx/ry. Подбор по макету (analysis.blurFit) подсвечивает
+ * предполагаемые точки активного слоя янтарными линиями.
  * Хэндлы: белый fill, синяя обводка; Alt/Space делают их прозрачными для
  * указателя (приоритет блока и пана).
  */
@@ -210,40 +213,13 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
             const p1 = { x: centerX - dir.x * ext, y: centerY - dir.y * ext };
             const p2 = { x: centerX + dir.x * ext, y: centerY + dir.y * ext };
             const sorted = [...gradient.stops].sort((a, c) => a.pos - c.pos);
-            // каноническая маска 4 зон: крайние стопы — якоря плато, их не двигаем
-            const canonical = activeTarget.kind === 'blurMask' && isFadeMask(gradient);
-            const dragStops = canonical ? sorted.slice(1, 4) : sorted;
+            // точки затухания маски blur-слоя (в оси самой маски): якоря плато не двигаются
+            const fade = activeTarget.kind === 'blurMask' ? fadePointsFromMask(gradient, false) : null;
+            const dragStops = fade ?? sorted;
             const at = (pos: number) => ({
                 x: centerX + dir.x * ((pos / 100 - 0.5) * len),
                 y: centerY + dir.y * ((pos / 100 - 0.5) * len),
             });
-            const stopDrag = (e: ReactPointerEvent, stopId: string) => {
-                if (e.button !== 0 || viewSpace) return;
-                e.stopPropagation();
-                const idx = sorted.findIndex((s) => s.id === stopId);
-                if (idx < 0) return;
-                // соседние стопы держат порядок: двигаемый не пересекает их
-                const lo = idx > 0 ? sorted[idx - 1].pos : 0;
-                const hi = idx < sorted.length - 1 ? sorted[idx + 1].pos : 100;
-                pushed.current = false;
-                startPointerDrag(e, ({ x, y }) => {
-                    const p = stagePoint(x, y);
-                    if (!p) return;
-                    // проекция указателя на ось -> % вдоль оси (0 = начало, 100 = конец)
-                    const t =
-                        (((p.x - centerX) * dir.x + (p.y - centerY) * dir.y) / len) * 100 + 50;
-                    const pos = round01(Math.min(hi, Math.max(lo, t)));
-                    beginGesture();
-                    update(
-                        (d) => {
-                            const g = readGradient(d, activeTarget);
-                            const stop = g?.stops.find((s) => s.id === stopId);
-                            if (stop) stop.pos = pos;
-                        },
-                        { transient: true }
-                    );
-                });
-            };
 
             // границы зон — поперёк оси, через весь блок (клип по скруглению)
             const n = { x: -dir.y, y: dir.x };
@@ -259,6 +235,43 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
                 y: q.y + side.y * off,
                 anchor: side.x < 0 ? ('end' as const) : side.x > 0 ? ('start' as const) : ('middle' as const),
             });
+
+            const stopDrag = (e: ReactPointerEvent, stopId: string) => {
+                if (e.button !== 0 || viewSpace) return;
+                e.stopPropagation();
+                const idx = sorted.findIndex((s) => s.id === stopId);
+                if (idx < 0) return;
+                // Shift на точке затухания меняет не позицию, а прозрачность — тянуть поперёк оси
+                const alphaMode = e.shiftKey && fade?.some((p) => p.id === stopId) === true;
+                const startAlpha = sorted[idx].alpha;
+                // соседние стопы держат порядок: двигаемый не пересекает их
+                const lo = idx > 0 ? sorted[idx - 1].pos : 0;
+                const hi = idx < sorted.length - 1 ? sorted[idx + 1].pos : 100;
+                pushed.current = false;
+                startPointerDrag(e, ({ x, y }) => {
+                    const p = stagePoint(x, y);
+                    if (!p) return;
+                    // проекция указателя на ось -> % вдоль оси (0 = начало, 100 = конец)
+                    const t =
+                        (((p.x - centerX) * dir.x + (p.y - centerY) * dir.y) / len) * 100 + 50;
+                    const pos = round01(Math.min(hi, Math.max(lo, t)));
+                    // проекция поперёк оси (в сторону подписи — плюс), px стейджа
+                    const perp = (p.x - centerX) * side.x + (p.y - centerY) * side.y;
+                    const alpha =
+                        Math.round(Math.min(1, Math.max(0, startAlpha + perp / ALPHA_DRAG_PX)) * 100) / 100;
+                    beginGesture();
+                    update(
+                        (d) => {
+                            const g = readGradient(d, activeTarget);
+                            const stop = g?.stops.find((s) => s.id === stopId);
+                            if (!stop) return;
+                            if (alphaMode) stop.alpha = alpha;
+                            else stop.pos = pos;
+                        },
+                        { transient: true }
+                    );
+                });
+            };
             const zoneLines =
                 activeTarget.kind === 'blurMask' ? (
                     <g clipPath={`url(#${CLIP_ID})`}>
@@ -303,8 +316,8 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
             const fitGuides =
                 fitLayer !== null && fitAngle !== null && sameAngle(gradient.angle, fitAngle) ? (
                     <g clipPath={`url(#${CLIP_ID})`} className="pointer-events-none">
-                        {[fitLayer.start, fitLayer.mid, fitLayer.end].map((pos, i) => {
-                            const q = at(pos);
+                        {fitLayerPoints(fitLayer).map((pt, i) => {
+                            const q = at(pt.pos);
                             // подпись макета — с противоположной стороны оси, чтобы не липнуть к подписям точек
                             const fq = labelPos(q, -14);
                             const fitAnchor = side.x < 0 ? 'start' : side.x > 0 ? 'end' : 'middle';
@@ -330,7 +343,7 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
                                         strokeWidth={3}
                                         fill="#f59e0b"
                                     >
-                                        {`макет ${fmtNum(pos)}%`}
+                                        {`макет ${fmtNum(pt.pos)}% · α ${fmtNum(pt.alpha, 2)}`}
                                     </text>
                                 </g>
                             );
@@ -377,8 +390,8 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
                         />
                     </g>
                     <circle cx={centerX} cy={centerY} r={2.5} fill="rgba(255, 255, 255, 0.55)" />
-                    {/* точки затухания: ромбы на оси; подписи — у канонических 4 зон */}
-                    {dragStops.map((stop, i) => {
+                    {/* точки затухания: ромбы на оси, в подписи позиция и прозрачность */}
+                    {dragStops.map((stop) => {
                         const q = at(stop.pos);
                         const lp = labelPos(q, 14);
                         return (
@@ -415,8 +428,8 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
                                     strokeWidth={3}
                                     fill="#fff"
                                 >
-                                    {canonical
-                                        ? (FADE_LABELS[i] ?? fmtNum(stop.pos))
+                                    {fade
+                                        ? `${fmtNum(stop.pos)}% · α ${fmtNum(stop.alpha, 2)}`
                                         : `${fmtNum(stop.pos)}%`}
                                 </text>
                             </g>

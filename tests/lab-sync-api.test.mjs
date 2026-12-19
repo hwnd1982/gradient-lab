@@ -107,16 +107,27 @@ try {
     const { MethodologySchema, AnalysisSchema, defaultBlockState } = await jiti.import(
         `${ROOT}src/schema.ts`
     );
+    // источник методики: снимок сервера (lab-sync/methodology.json) обязан ему соответствовать
+    const { METHODOLOGY } = await jiti.import(`${ROOT}src/lib/methodology.ts`);
     const state = defaultBlockState();
 
     // ── methodology: снапшот статикой (503-блок отброшен: у lab-sync нет env-гейта) ──
     {
         const meth = await body(await call('GET', '/api/methodology'));
-        check('methodology: 200 и version 2', meth.status === 200 && meth.json.version === 2);
+        check(
+            'methodology: 200 и version как в источнике',
+            meth.status === 200 && meth.json.version === METHODOLOGY.version,
+            `снимок ${meth.json.version}, источник ${METHODOLOGY.version}`
+        );
         const m = meth.json;
         check(
-            'methodology: 7 фаз + инварианты + text',
-            m.phases.length === 7 && m.invariants.length > 0 && m.text.length > 500
+            'methodology: фазы + инварианты + text как в источнике',
+            m.phases.length === METHODOLOGY.phases.length &&
+                m.invariants.length > 0 &&
+                m.text.length > 500 &&
+                m.text === METHODOLOGY.text &&
+                m.phases.at(-1)?.id === METHODOLOGY.phases.at(-1)?.id,
+            `фаз ${m.phases.length} против ${METHODOLOGY.phases.length}, text ${m.text === METHODOLOGY.text ? 'совпадает' : 'расходится'}`
         );
         // адаптация: вместо dev-импорта — снапшот сервера против MethodologySchema
         const parsed = MethodologySchema.safeParse(m);

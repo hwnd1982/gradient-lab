@@ -1348,8 +1348,9 @@ export default function App() {
             <footer className="flex h-7 shrink-0 items-center overflow-hidden border-t border-lab-border bg-lab-panel px-4 text-[10px] text-lab-muted">
                 <span className="truncate">
                     Ctrl+Z — отмена · Delete — удалить стоп · линия на холсте — поворот оси · ромбы и
-                    пунктир — точки затухания блюра · \ — A/B референса · Ctrl+колесо — зум · тяни
-                    пустое место — пан · Space/СКМ — пан · Alt+тяни — блок/фон стейджа
+                    пунктир — точки затухания блюра (Shift+тяни поперёк — прозрачность) · \ — A/B
+                    референса · Ctrl+колесо — зум · тяни пустое место — пан · Space/СКМ — пан ·
+                    Alt+тяни — блок/фон стейджа
                 </span>
             </footer>
         </div>

@@ -1,17 +1,18 @@
 import { useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
 import { BASE_FITS, BLEND_MODES } from '../constants';
-import { defaultBlurLayer, defaultLinearGradient, uid } from '../schema';
+import { defaultBlurLayer, defaultLinearGradient, fitLayerPoints, uid } from '../schema';
 import { fmtNum, parseRgba, rgbaString } from '../lib/color';
 import { blurEdgeIssues } from '../lib/blurEdges';
 import { isFullRect } from '../lib/axis';
 import {
-    applyFadeZones,
     fadeAngle,
-    fadeZonesFromMask,
-    setFade,
-    withZone,
-    type FadeZones,
+    fadePointsFromMask,
+    insertFadePoint,
+    patchFadePoint,
+    removeFadePoint,
+    setFadePoints,
+    type FadePoint,
 } from '../lib/blurFade';
 import { blurFitKey } from '../lib/blurFit';
 import { getImage } from '../lib/imageCache';
@@ -85,11 +86,14 @@ const BLUR_ROLE = [
     },
 ] as const;
 
-/** Стандартные зоны затухания по роли слоя (те же, что в стартовом примере). */
-const DEFAULT_ZONES: FadeZones[] = [
-    { start: 40, mid: 55, end: 70 },
-    { start: 55, mid: 70, end: 85 },
-];
+/**
+ * Стандартные точки затухания по роли слоя — дефолт «4 зоны» (0 → 0.5 → 1,
+ * тот же, что в стартовом примере): закрывает большинство случаев, дальше
+ * точки правятся, добавляются и убираются.
+ */
+function defaultFadePoints(index: number): FadePoint[] {
+    return fadePointsFromMask(defaultBlurLayer(index).mask) ?? [];
+}
 
 /**
  * Пересчёт величин кропа в величины макета: pxcss = px лабы / scale;
@@ -168,8 +172,9 @@ const LINEARITY_TEXT: Record<BlurFitLayer['linearity'], string> = {
 
 /**
  * Подбор двух блюров по референсу (analysis.blurFit): сначала верхняя граница
- * 1-го блюра, ниже — 2-го, затем линейность затухания и разница радиусов.
- * «Применить подбор» записывает радиусы и 4 зоны обоим слоям.
+ * 1-го блюра, ниже — 2-го, затем прозрачность точек, затухание и разница
+ * радиусов. «Применить подбор» записывает радиусы, ось и точки затухания
+ * (позиция + прозрачность) обоим слоям.
  */
 function BlurFitPanel() {
     const state = useLabStore((s) => s.state);
@@ -197,7 +202,11 @@ function BlurFitPanel() {
                 layer.visible = true;
                 layer.radius = f.radius;
                 layer.rect = { x: 0, y: 0, w: 100, h: 100 };
-                setFade(layer, f, fit.angle);
+                setFadePoints(
+                    layer,
+                    fitLayerPoints(f).map((p) => ({ id: uid(), pos: p.pos, alpha: p.alpha })),
+                    fit.angle
+                );
             });
         });
     };
@@ -210,7 +219,7 @@ function BlurFitPanel() {
             {!hasRef ? (
                 <p className="text-[10px] leading-relaxed text-lab-muted">
                     Загрузите скриншот макета во вкладке «Макет» — анализ найдёт границы обоих
-                    блюров, линейность затухания и радиусы
+                    блюров, прозрачность точек затухания и радиусы
                 </p>
             ) : computing ? (
                 <p className="text-[10px] leading-relaxed text-lab-muted">
@@ -223,24 +232,31 @@ function BlurFitPanel() {
                 </p>
             ) : (
                 <>
-                    {fit.layers.map((l, i) => (
-                        <div key={i} className="flex flex-col gap-1">
-                            <span className="text-[10px] leading-none text-lab-text">
-                                {i + 1}-й блюр
-                                {fit.layers.length === 1 && l.radius > BLUR_ROLE[0].max
-                                    ? ' (верхний, ::after)'
-                                    : i === 0
-                                      ? ' (нижний, ::before)'
-                                      : ' (верхний, ::after)'}
-                            </span>
-                            <StatRow
-                                label="граница · половина · полный"
-                                value={`${l.start}% · ${l.mid}% · ${l.end}%`}
-                            />
-                            <StatRow label="затухание" value={LINEARITY_TEXT[l.linearity]} />
-                            <StatRow label="радиус" value={`${l.radius}px`} />
-                        </div>
-                    ))}
+                    {fit.layers.map((l, i) => {
+                        const pts = fitLayerPoints(l);
+                        return (
+                            <div key={i} className="flex flex-col gap-1">
+                                <span className="text-[10px] leading-none text-lab-text">
+                                    {i + 1}-й блюр
+                                    {fit.layers.length === 1 && l.radius > BLUR_ROLE[0].max
+                                        ? ' (верхний, ::after)'
+                                        : i === 0
+                                          ? ' (нижний, ::before)'
+                                          : ' (верхний, ::after)'}
+                                </span>
+                                <StatRow
+                                    label="граница · середина · полный"
+                                    value={`${l.start}% · ${l.mid}% · ${l.end}%`}
+                                />
+                                <StatRow
+                                    label="прозрачность точек"
+                                    value={pts.map((p) => fmtNum(p.alpha, 2)).join(' · ')}
+                                />
+                                <StatRow label="затухание" value={LINEARITY_TEXT[l.linearity]} />
+                                <StatRow label="радиус" value={`${l.radius}px`} />
+                            </div>
+                        );
+                    })}
                     <StatRow
                         label="радиусы"
                         value={
@@ -252,7 +268,7 @@ function BlurFitPanel() {
                     <StatRow label="точность" value={`${Math.round(fit.confidence * 100)}%`} />
                     <button
                         type="button"
-                        title="Записать радиусы и 4 зоны обоим блюрам; на холсте появятся их точки"
+                        title="Записать радиусы, ось и точки затухания с прозрачностью обоим блюрам; на холсте появятся их точки"
                         className="cursor-pointer rounded-md border border-transparent bg-lab-accent px-2.5 py-1.5 text-xs text-white hover:border-lab-accent"
                         onClick={apply}
                     >
@@ -265,9 +281,10 @@ function BlurFitPanel() {
 }
 
 /**
- * Карточка blur-слоя: видимость, радиус, ось затухания и 4 зоны маски
- * (начало → половина → полный). Клик по заголовку делает слой активным на
- * холсте (линия, точки и границы зон). Легаси-поля слоя (область, заливка)
+ * Карточка blur-слоя: видимость, радиус, ось затухания и точки маски — у
+ * каждой позиция и прозрачность (дефолт «4 зоны»: 0 → 0.5 → 1); точки
+ * добавляются и убираются. Клик по заголовку делает слой активным на холсте
+ * (линия, точки и границы зон). Легаси-поля слоя (область, заливка)
  * редакторов не имеют — только приведение к стандарту.
  */
 function BlurLayerCard({ index }: { index: number }) {
@@ -283,13 +300,12 @@ function BlurLayerCard({ index }: { index: number }) {
     const role = BLUR_ROLE[index] ?? BLUR_ROLE[1];
     // потолок слайдера не ниже текущего радиуса (легаси-слои с большим радиусом)
     const radiusMax = Math.max(role.max, Math.ceil(layer.radius));
-    const zonesInfo = fadeZonesFromMask(layer.mask);
-    const zones = zonesInfo?.zones ?? DEFAULT_ZONES[index] ?? DEFAULT_ZONES[1];
-    const setZones = (z: FadeZones, transient = false) =>
+    const points = fadePointsFromMask(layer.mask);
+    const setPoints = (pts: FadePoint[], transient = false, angle?: number) =>
         update(
             (d) => {
                 const l = d.blur.layers[index];
-                if (l) applyFadeZones(l, z);
+                if (l) setFadePoints(l, pts, angle);
             },
             { transient }
         );
@@ -347,29 +363,19 @@ function BlurLayerCard({ index }: { index: number }) {
                 <button
                     type="button"
                     className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2.5 py-1.5 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text"
-                    onClick={() =>
-                        update((d) => {
-                            const l = d.blur.layers[index];
-                            if (l) setFade(l, DEFAULT_ZONES[index] ?? DEFAULT_ZONES[1], 180);
-                        })
-                    }
+                    onClick={() => setPoints(defaultFadePoints(index), false, 180)}
                 >
                     Включить затухание (4 зоны)
                 </button>
-            ) : zonesInfo === null ? (
+            ) : points === null ? (
                 <div className="flex flex-col gap-1.5">
                     <p className="text-[10px] leading-relaxed text-lab-muted">
-                        Маска радиальная (старый формат) — стандарт требует линейных 4 зон
+                        Маска радиальная (старый формат) — точки затухания задаются линейной маской
                     </p>
                     <button
                         type="button"
                         className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2.5 py-1.5 text-xs text-lab-muted hover:border-lab-accent hover:text-lab-text"
-                        onClick={() =>
-                            update((d) => {
-                                const l = d.blur.layers[index];
-                                if (l) setFade(l, DEFAULT_ZONES[index] ?? DEFAULT_ZONES[1], 180);
-                            })
-                        }
+                        onClick={() => setPoints(defaultFadePoints(index), false, 180)}
                     >
                         Линейное затухание
                     </button>
@@ -381,54 +387,66 @@ function BlurLayerCard({ index }: { index: number }) {
                             label="Угол оси, °"
                             value={fadeAngle(layer)}
                             step={1}
-                            onChange={(v) =>
-                                update((d) => {
-                                    const l = d.blur.layers[index];
-                                    if (l) setFade(l, zones, v);
-                                })
-                            }
+                            onChange={(v) => setPoints(points, false, v)}
                         />
                     </div>
                     <div className="flex flex-col gap-2 border-t border-lab-border pt-2.5">
-                        <span className="text-[11px] leading-none text-lab-muted">
-                            Затухание по оси: 0 → ½ → 1
-                        </span>
-                        <UnitSlider
-                            label="Начало (0)"
-                            unit="%"
-                            value={zones.start}
-                            min={0}
-                            max={100}
-                            step={0.1}
-                            onChange={(v, continuous) =>
-                                setZones(withZone(zones, 'start', v), continuous === true)
-                            }
-                            onGestureStart={pushHistory}
-                        />
-                        <UnitSlider
-                            label="Середина (0.5)"
-                            unit="%"
-                            value={zones.mid}
-                            min={0}
-                            max={100}
-                            step={0.1}
-                            onChange={(v, continuous) =>
-                                setZones(withZone(zones, 'mid', v), continuous === true)
-                            }
-                            onGestureStart={pushHistory}
-                        />
-                        <UnitSlider
-                            label="Полный (1)"
-                            unit="%"
-                            value={zones.end}
-                            min={0}
-                            max={100}
-                            step={0.1}
-                            onChange={(v, continuous) =>
-                                setZones(withZone(zones, 'end', v), continuous === true)
-                            }
-                            onGestureStart={pushHistory}
-                        />
+                        <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] leading-none text-lab-muted">Точки затухания</span>
+                            <button
+                                type="button"
+                                title="Точка в середине самого длинного отрезка: прозрачность интерполируется, вид не меняется"
+                                className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2 py-1 text-[11px] leading-none text-lab-muted hover:border-lab-accent hover:text-lab-text"
+                                onClick={() => setPoints(insertFadePoint(points))}
+                            >
+                                + Точка
+                            </button>
+                        </div>
+                        {points.map((p, k) => (
+                            <div
+                                key={p.id}
+                                className="flex flex-col gap-2 rounded-md border border-lab-border/70 p-2"
+                            >
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[11px] leading-none text-lab-text">
+                                        Точка {k + 1}
+                                    </span>
+                                    <button
+                                        type="button"
+                                        title="Удалить точку"
+                                        aria-label={`Удалить точку ${k + 1}`}
+                                        disabled={points.length <= 1}
+                                        className="cursor-pointer rounded-md border border-lab-border bg-lab-panel2 px-2 py-1 text-xs leading-none text-lab-muted hover:border-lab-accent hover:text-lab-text disabled:cursor-default disabled:opacity-40"
+                                        onClick={() => setPoints(removeFadePoint(points, p.id))}
+                                    >
+                                        ×
+                                    </button>
+                                </div>
+                                <UnitSlider
+                                    label="Позиция"
+                                    unit="%"
+                                    value={p.pos}
+                                    min={0}
+                                    max={100}
+                                    step={0.1}
+                                    onChange={(v, continuous) =>
+                                        setPoints(patchFadePoint(points, p.id, { pos: v }), continuous === true)
+                                    }
+                                    onGestureStart={pushHistory}
+                                />
+                                <UnitSlider
+                                    label="Прозрачность"
+                                    value={p.alpha}
+                                    min={0}
+                                    max={1}
+                                    step={0.01}
+                                    onChange={(v, continuous) =>
+                                        setPoints(patchFadePoint(points, p.id, { alpha: v }), continuous === true)
+                                    }
+                                    onGestureStart={pushHistory}
+                                />
+                            </div>
+                        ))}
                     </div>
                 </>
             )}
@@ -525,7 +543,8 @@ function BlurTab() {
                     <p className="text-[10px] leading-relaxed text-lab-muted">
                         Нижний (::before) — малый радиус 5–6 px, затухает выше; верхний (::after) —
                         радиус 10–30 px, накладывается на вторую половину затухания нижнего. Оба на
-                        всю область; маска каждого — 4 зоны по оси: 0 → до 0.5 → до 1 → 1
+                        всю область; маска каждого — точки затухания по оси (старт — 0 → 0.5 → 1):
+                        у каждой точки своя позиция и прозрачность
                     </p>
                     <BlurFitPanel />
                 </>

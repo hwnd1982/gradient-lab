@@ -6,9 +6,11 @@ import { getCanvas } from './imageCache';
 
 /**
  * Подбор ДВУХ блюров по референсу (analysis.blurFit). Модель стандарта:
- * маска каждого блюра — 4 зоны по оси (плато 0 → рампа до 0.5 → рампа до 1 →
- * плато 1), нижний (::before, малый радиус) затухает выше, верхний (::after,
- * радиус больше) накладывается на вторую половину его затухания.
+ * маска каждого блюра — затухание по оси из трёх точек (дефолт «4 зоны»:
+ * плато → рампа → рампа → плато), нижний (::before, малый радиус) затухает
+ * выше, верхний (::after, радиус больше) накладывается на вторую половину
+ * его затухания. Прозрачность точек — такая, как в макете: 0 → 0.5 → 1
+ * лишь дефолт, подгонка возвращает реальные α.
  *
  * Порядок оценки — как ставит задачу методика, сверху вниз:
  *  1. верхняя граница 1-го блюра — НАЧАЛО РАСХОЖДЕНИЯ: первая полоса поперёк
@@ -19,8 +21,9 @@ import { getCanvas } from './imageCache';
  *  3. ниже — граница 2-го и его радиус: при известном 1-м перебор радиуса 2-го
  *     совместной регрессией по полосам зоны (::after размывает результат
  *     ::before — стек двух гауссов);
- *  4. насколько линейно затухание: α-профили m1(y), m2(y) → рампы
- *     (a, 0) → (b, 0.5) → (c, 1); середина b против геометрической — skew;
+ *  4. затухание: α-профили m1(y), m2(y) → три точки (позиция, прозрачность)
+ *     (a, α1) → (b, α2) → (c, α3); прямая рампа или с изломом — по тому,
+ *     насколько свободная середина объясняет лучше прямой;
  *  5. уточнение: радиус 1-го пересчитывается ровно по чистой полосе от его
  *     границы до границы 2-го, 2-й — заново при новом 1-м.
  *
@@ -63,9 +66,9 @@ export interface FitDeps {
     blur: (radius: number, frame: Frame) => Frame;
 }
 
-/** Кандидаты радиуса, px рамки: чаще у малых (нижний блюр — 5–6 px блока). */
+/** Кандидаты радиуса, px рамки: чаще у малых (нижний блюр — 5–6 px блока); 20 — дефолт верхнего. */
 export const FIT_RADII = [
-    0.75, 1, 1.25, 1.5, 2, 2.5, 3, 3.75, 4.5, 5.5, 6.5, 8, 10, 12, 14.5, 17.5, 21, 25, 30, 36, 43,
+    0.75, 1, 1.25, 1.5, 2, 2.5, 3, 3.75, 4.5, 5.5, 6.5, 8, 10, 12, 14.5, 17.5, 20, 23, 26, 30, 36, 43,
 ];
 
 /** Длинная сторона рамки подбора, px: радиусы 5–6 px блока остаются различимы. */
@@ -92,20 +95,46 @@ const MONO_TOL = 0.05;
 const MONO_WINDOW = 5;
 /** Шаг сетки α 1-го блюра в совместной регрессии полосы. */
 const M1_STEP = 0.02;
-const M1_STEPS = Math.round(1 / M1_STEP);
+/** Запас сетки амплитуды вверх: α = 1 с шумом не срезается (иначе плато занижается), в результат идёт с clamp01. */
+const M1_POS = 0.15;
+const M1_STEPS = Math.round((1 + M1_POS) / M1_STEP);
 /** Запас сетки амплитуды в минус: шум полосы без блюра несмещённый. */
 const M1_NEG = 0.1;
 const M1_NEG_STEPS = Math.round(M1_NEG / M1_STEP);
 /** Минимальная энергия регрессора на пиксель полосы (уровни²): ниже — полоса без текстуры, неинформативна. */
 const MIN_ENERGY = 0.05;
-/** |skew| не больше — затухание линейное (середина на геометрической середине). */
-const LINEAR_SKEW = 0.08;
-/** Формы рампы для грубого перебора: доля рампы до половинной силы. */
+/** Формы рампы для грубого перебора: доля рампы до середины. */
 const T_STARTS = [0.2, 0.35, 0.5, 0.65, 0.8];
-/** Половинная сила не ближе к краям рампы — иначе рампа вырождается в ступень. */
+/** Середина не ближе к краям рампы — иначе рампа вырождается в ступень. */
 const T_MIN = 0.02;
 /** Полос профиля альфы (строки рамки сгоняются в бины). */
 const PROFILE_BINS = 200;
+/** Окно сглаживания α-профиля, бины в каждую сторону — шум полосы не должен гнуть рампу. */
+const SMOOTH_BINS = 2;
+/** Связь α середины с хордой (вес к сумме весов профиля): у прямой рампы середина иначе неопределима. */
+const PRIOR_MID = 0.004;
+/** Середина тяготеет к геометрической середине рампы (вес к сумме весов профиля). */
+const PRIOR_CENTER = 0.002;
+/** Прямая жёсткая связь (середина на хорде) — модель «рампа без излома». */
+const STIFF_MID = 1e4;
+/** Прозрачность точек за пределами [−OUT_LEVEL, 1 + OUT_LEVEL] штрафуется (вес к сумме весов). */
+const OUT_LEVEL = 0.05;
+const OUT_PENALTY = 2;
+/** Свободная середина обязана объяснять больше прямой не меньше чем на это (средний квадрат α): прямые дают ≤ 0.0001, изломы ≥ 0.001. */
+const LINEAR_GAIN = 0.0004;
+/** Наклон первого отрезка к наклону второго: больше EASE_RATIO — быстрый старт, меньше — медленный. */
+const EASE_RATIO = 1.38;
+/** α ближе к 0 или 1 — округляется в них (шум уровня не выносится в маску). */
+const ALPHA_SNAP = 0.02;
+/** Подъём α за рампу меньше — затухания нет: α постоянна от границы блюра. */
+const MIN_RISE = 0.05;
+/**
+ * Равные по невязке рампы: ближе граница и уже рампа (на 1% оси) — у профиля
+ * без затухания иначе неопределимо. На два порядка меньше реальной разницы
+ * невязок: влияет только на точные равенства.
+ */
+const TIE_START = 1e-6;
+const TIE_WIDTH = 1e-6;
 /** Отступ valid-маски от края блока, px рамки (кромки и скругления референса). */
 const VALID_MARGIN = 2;
 
@@ -165,26 +194,92 @@ function refineRadius(cands: number[], vals: ArrayLike<number>): number {
     return Math.exp(Math.min(hi, Math.max(lo, x)));
 }
 
+interface ProfilePoint {
+    pos: number;
+    m: number;
+    w: number;
+}
+
 interface RampFit {
     start: number;
     mid: number;
     end: number;
+    /** доля рампы до середины (0.5 — середина на геометрической середине); прямой рампе — 0 */
     skew: number;
+    /** прозрачность в точках start → mid → end, 0..1 */
+    alphas: [number, number, number];
+    /** linear — рампа прямая; ease-in — первый отрезок медленнее второго; ease-out — быстрее */
+    linearity: BlurFitLayer['linearity'];
+}
+
+/** Прозрачность трёх точек рампы: start → mid → end. */
+interface Levels {
+    u: number;
+    v: number;
+    w: number;
+}
+
+/** Система 3×3 с симметричной матрицей (A — uu, uv, uw, vv, vw, ww) — Гаусс с выбором ведущего. */
+function solve3(A: ArrayLike<number>, B: ArrayLike<number>): Levels {
+    const m = [
+        [A[0], A[1], A[2], B[0]],
+        [A[1], A[3], A[4], B[1]],
+        [A[2], A[4], A[5], B[2]],
+    ];
+    for (let col = 0; col < 3; col++) {
+        let piv = col;
+        for (let r = col + 1; r < 3; r++) {
+            if (Math.abs(m[r][col]) > Math.abs(m[piv][col])) piv = r;
+        }
+        [m[col], m[piv]] = [m[piv], m[col]];
+        const d = m[col][col];
+        if (Math.abs(d) < 1e-18) continue;
+        for (let r = col + 1; r < 3; r++) {
+            const f = m[r][col] / d;
+            if (f === 0) continue;
+            for (let k = col; k < 4; k++) m[r][k] -= f * m[col][k];
+        }
+    }
+    const x = [0, 0, 0];
+    for (let r = 2; r >= 0; r--) {
+        let s = m[r][3];
+        for (let k = r + 1; k < 3; k++) s -= m[r][k] * x[k];
+        x[r] = Math.abs(m[r][r]) < 1e-18 ? 0 : s / m[r][r];
+    }
+    return { u: x[0], v: x[1], w: x[2] };
 }
 
 /**
- * Аппроксимация α-профиля рампой (a, 0) → (b, 0.5) → (c, 1): a — граница
- * блюра, c — полная сила, b — точка половинной силы (t — доля рампы до неё:
- * 0.5 — линейная, больше — медленный старт, меньше — быстрый). Граница ищется
- * в коридоре [minStart, maxStart]: грубо — формы t × перебор a/c, точно —
- * покоординатный спуск. skew = смещение b от геометрической середины в долях
- * длины рампы. null — профиль не выражен (силы мало).
+ * Сглаженный α-профиль: взвешенное среднее по окну ±SMOOTH_BINS бинов;
+ * веса бинов не меняются (пустой бин веса не набирает).
  */
-function fitRamp(
-    profile: { pos: number; m: number; w: number }[],
-    minStart: number,
-    maxStart: number
-): RampFit | null {
+function smoothProfile(profile: ProfilePoint[]): ProfilePoint[] {
+    const n = profile.length;
+    const cs = new Float64Array(n + 1);
+    const cw = new Float64Array(n + 1);
+    for (let i = 0; i < n; i++) {
+        cs[i + 1] = cs[i] + profile[i].w * profile[i].m;
+        cw[i + 1] = cw[i] + profile[i].w;
+    }
+    return profile.map((p, i) => {
+        const lo = Math.max(0, i - SMOOTH_BINS);
+        const hi = Math.min(n, i + SMOOTH_BINS + 1);
+        const w = cw[hi] - cw[lo];
+        return { pos: p.pos, m: w > 0 ? (cs[hi] - cs[lo]) / w : p.m, w: p.w };
+    });
+}
+
+/**
+ * Аппроксимация α-профиля рампой через три точки (a, α) → (b, α) → (c, α):
+ * a — граница блюра, c — полная сила, b — середина (t — доля рампы до неё);
+ * за крайними точками α постоянна. Прозрачность точек — взвешенный МНК при
+ * данных позициях (0 → 0.5 → 1 — лишь дефолт). Граница ищется в коридоре
+ * [minStart, maxStart]: грубо — формы t × перебор a/c, точно —
+ * покоординатный спуск. Пока свободная середина не объясняет заметно больше
+ * прямой, рампа считается прямой (середина на хорде). skew = смещение b от
+ * геометрической середины в долях длины рампы. null — профиль не выражен.
+ */
+function fitRamp(profile: ProfilePoint[], minStart: number, maxStart: number): RampFit | null {
     let total = 0;
     let peak = 0;
     for (const p of profile) {
@@ -193,57 +288,151 @@ function fitRamp(
     }
     if (total <= 0 || peak < M_DETECT) return null;
     // полная сила может лежать за краем рамки (рампа не закончилась) — c ищется до 130
-    const pts = profile.map((p) => ({ pos: p.pos, m: Math.min(1.5, Math.max(-0.5, p.m)), w: p.w }));
-    const cost = (a: number, t: number, c: number): number => {
+    const pts = smoothProfile(profile).map((p) => ({ pos: p.pos, m: Math.min(1.5, Math.max(-0.5, p.m)), w: p.w }));
+
+    /** Прозрачность точек при данных позициях — взвешенный МНК; midPrior — вес связи α середины с хордой (к сумме весов). */
+    const levels = (a: number, b: number, c: number, midPrior: number): Levels => {
+        const A = new Float64Array(6);
+        const B = new Float64Array(3);
+        for (const p of pts) {
+            const x = p.pos;
+            let su = 0;
+            let sv = 0;
+            let sw = 0;
+            if (x <= a) su = 1;
+            else if (x <= b) {
+                const f = (x - a) / (b - a);
+                su = 1 - f;
+                sv = f;
+            } else if (x < c) {
+                const f = (x - b) / (c - b);
+                sv = 1 - f;
+                sw = f;
+            } else sw = 1;
+            const wt = p.w;
+            A[0] += wt * su * su;
+            A[1] += wt * su * sv;
+            A[2] += wt * su * sw;
+            A[3] += wt * sv * sv;
+            A[4] += wt * sv * sw;
+            A[5] += wt * sw * sw;
+            B[0] += wt * su * p.m;
+            B[1] += wt * sv * p.m;
+            B[2] += wt * sw * p.m;
+        }
+        // строка «α середины = хорда»: v − ((1 − t)·u + t·w) ≈ 0
+        const t = (b - a) / (c - a);
+        const pw = midPrior * total;
+        A[0] += pw * (1 - t) * (1 - t);
+        A[1] -= pw * (1 - t);
+        A[2] += pw * t * (1 - t);
+        A[3] += pw;
+        A[4] -= pw * t;
+        A[5] += pw * t * t;
+        const ridge = 1e-9 * total;
+        A[0] += ridge;
+        A[3] += ridge;
+        A[5] += ridge;
+        return solve3(A, B);
+    };
+    /** Невязка профиля с рампой (a, t, c) при оптимальной прозрачности — средний квадрат α, со штрафами. */
+    const cost = (a: number, t: number, c: number, midPrior: number): { e: number; lv: Levels } => {
         const b = a + t * (c - a);
+        const lv = levels(a, b, c, midPrior);
         let e = 0;
         for (const p of pts) {
+            const x = p.pos;
             let m: number;
-            if (p.pos <= a) m = 0;
-            else if (p.pos >= c) m = 1;
-            else m = p.pos <= b ? (0.5 * (p.pos - a)) / (b - a) : 0.5 + (0.5 * (p.pos - b)) / (c - b);
+            if (x <= a) m = lv.u;
+            else if (x <= b) m = lv.u + ((lv.v - lv.u) * (x - a)) / (b - a);
+            else if (x < c) m = lv.v + ((lv.w - lv.v) * (x - b)) / (c - b);
+            else m = lv.w;
             const d = p.m - m;
             e += p.w * d * d;
         }
-        return e / total;
-    };
-    const aMax = Math.max(minStart, Math.min(maxStart, 99));
-    let best = { a: minStart, t: 0.5, c: 100, e: Infinity };
-    const tryFit = (a: number, t: number, c: number): void => {
-        if (!(c > a) || t < T_MIN || t > 1 - T_MIN) return;
-        const e = cost(a, t, c);
-        if (e < best.e) best = { a, t, c, e };
-    };
-    // 1) грубо: формы рампы × перебор границы и полной силы
-    for (const t of T_STARTS) {
-        for (let a = minStart; a <= aMax; a += 1) {
-            for (let c = a + 1; c <= 130; c += 1) tryFit(a, t, c);
+        const dMid = lv.v - ((1 - t) * lv.u + t * lv.w);
+        e += midPrior * total * dMid * dMid;
+        for (const x of [lv.u, lv.v, lv.w]) {
+            const out = Math.max(0, -OUT_LEVEL - x, x - 1 - OUT_LEVEL);
+            e += OUT_PENALTY * total * out * out;
         }
+        e += PRIOR_CENTER * total * (t - 0.5) * (t - 0.5);
+        e += TIE_START * total * (a - minStart) + TIE_WIDTH * total * (c - a);
+        return { e: e / total, lv };
+    };
+    interface Shape {
+        a: number;
+        t: number;
+        c: number;
+        e: number;
     }
-    // 2) точно: покоординатный спуск с дроблением шага
-    for (let step = 1; step >= 0.05; step /= 2) {
-        for (let pass = 0; pass < 60; pass++) {
-            const { a, t, c } = best;
-            tryFit(Math.max(minStart, a - step), t, c);
-            tryFit(Math.min(aMax, a + step), t, c);
-            tryFit(a, t - step, c);
-            tryFit(a, t + step, c);
-            tryFit(a, t, c - step);
-            tryFit(a, t, c + step);
-            if (best.a === a && best.t === t && best.c === c) break;
+    /** Поиск рампы при границе не выше cap: грубо — формы t × перебор a/c, точно — покоординатный спуск с дроблением шага. */
+    const search = (cap: number): Shape => {
+        const hi = Math.max(minStart, Math.min(cap, 99));
+        let found: Shape = { a: minStart, t: 0.5, c: 100, e: Infinity };
+        const tryFit = (a: number, t: number, c: number): void => {
+            if (!(c > a) || t < T_MIN || t > 1 - T_MIN) return;
+            const e = cost(a, t, c, PRIOR_MID).e;
+            if (e < found.e) found = { a, t, c, e };
+        };
+        for (const t of T_STARTS) {
+            for (let a = minStart; a <= hi; a += 1) {
+                for (let c = a + 1; c <= 130; c += 1) tryFit(a, t, c);
+            }
         }
+        for (let step = 1; step >= 0.05; step /= 2) {
+            for (let pass = 0; pass < 60; pass++) {
+                const { a, t, c } = found;
+                tryFit(Math.max(minStart, a - step), t, c);
+                tryFit(Math.min(hi, a + step), t, c);
+                tryFit(a, t - step, c);
+                tryFit(a, t + step, c);
+                tryFit(a, t, c - step);
+                tryFit(a, t, c + step);
+                if (found.a === a && found.t === t && found.c === c) break;
+            }
+        }
+        return found;
+    };
+    let best = search(maxStart);
+    // граница упёрлась в коридор — блюр есть уже выше начала расхождения
+    // (плато с α > 0): рампа начинается ниже, коридор открывается
+    if (best.a >= Math.max(minStart, Math.min(maxStart, 99)) - 1e-9 && maxStart < 99) {
+        const open = search(99);
+        if (open.e < best.e) best = open;
     }
-    // рампа короче 1% — ступень
+    // затухания нет: α до рампы и после одна — постоянная прозрачность от границы
+    const flatLv = levels(best.a, best.a + 0.5 * (best.c - best.a), best.c, STIFF_MID);
+    if (Math.abs(flatLv.w - flatLv.u) < MIN_RISE) {
+        const s = clampRange(best.a);
+        return { start: s, mid: s, end: s, skew: 0, alphas: [flatLv.w, flatLv.w, flatLv.w], linearity: 'linear' };
+    }
+    // рампа короче 1% — ступень: α до и после
     if (best.c - best.a < 1) {
         const s = (best.a + best.c) / 2;
-        return { start: s, mid: s, end: s, skew: 0 };
+        const stepLv = levels(s - 0.25, s, s + 0.25, STIFF_MID);
+        return { start: s, mid: s, end: s, skew: 0, alphas: [stepLv.u, (stepLv.u + stepLv.w) / 2, stepLv.w], linearity: 'linear' };
     }
-    return {
-        start: best.a,
-        mid: best.a + best.t * (best.c - best.a),
-        end: best.c,
-        skew: best.t - 0.5,
-    };
+    // прямая рампа: середина на хорде
+    const straight = cost(best.a, 0.5, best.c, STIFF_MID);
+    const free = cost(best.a, best.t, best.c, PRIOR_MID);
+    if (straight.e - free.e < LINEAR_GAIN) {
+        return { start: best.a, mid: (best.a + best.c) / 2, end: best.c, skew: 0, alphas: [straight.lv.u, straight.lv.v, straight.lv.w], linearity: 'linear' };
+    }
+    const b = best.a + best.t * (best.c - best.a);
+    const { u, v, w } = free.lv;
+    const s1 = Math.abs((v - u) / (b - best.a));
+    const s2 = Math.abs((w - v) / (best.c - b));
+    const linearity: RampFit['linearity'] =
+        s1 + s2 < 1e-6 || (s1 <= EASE_RATIO * s2 && s2 <= EASE_RATIO * s1)
+            ? 'linear'
+            : s1 > s2
+              ? 'ease-out'
+              : 'ease-in';
+    if (linearity === 'linear') {
+        return { start: best.a, mid: (best.a + best.c) / 2, end: best.c, skew: 0, alphas: [straight.lv.u, straight.lv.v, straight.lv.w], linearity };
+    }
+    return { start: best.a, mid: b, end: best.c, skew: best.t - 0.5, alphas: [u, v, w], linearity };
 }
 
 /** Профиль в рамке: [start, mid, end] в 0..100. */
@@ -551,7 +740,8 @@ export function fitProgressiveBlur(input: FitInput, deps: FitDeps): BlurFit | nu
             // где работают оба блюра, x1 ≈ x2 − x3 (большой блюр почти стирает
             // детали малого): «1-й + 2-й + лёгкое затемнение» объясняет полосу
             // не хуже «только 2-й + сильное затемнение». Развязывают структуру
-            // модели: α 1-го вдоль оси не убывает (4 зоны), гейн меняется плавно —
+            // модели: α 1-го вдоль оси не убывает (затухание сверху вниз), гейн
+            // меняется плавно —
             // полоса опирается на предыдущие (aMin — пол амплитуды по медиане
             // последних полос, одиночный шум не «рахватывает» его вверх; q — гейн)
             const flat = Math.abs(qPrior - 1) < G_FLAT;
@@ -607,12 +797,14 @@ export function fitProgressiveBlur(input: FitInput, deps: FitDeps): BlurFit | nu
             }
             if (run) y2 = y;
         }
-        const vals = alts.map((j) => pooled(j, top));
+        // радиус 2-го выбирают полосы, где он работает: выше y2 кандидаты различаются одним шумом
+        const from = y2 >= 0 ? y2 : top;
+        const vals = alts.map((j) => pooled(j, from));
         let kb = 0;
         for (let i = 1; i < vals.length; i++) if (vals[i] < vals[kb]) kb = i;
         // ни один кандидат не объяснил больше, чем один 1-й блюр, — второго нет
         const r2 =
-            y2 >= 0 && vals.length > 0 && vals[kb] < pooled(alone, top) ? refineRadius(cands.slice(1), vals) : null;
+            y2 >= 0 && vals.length > 0 && vals[kb] < pooled(alone, from) ? refineRadius(cands.slice(1), vals) : null;
         // второй не отличим от первого (стек ≈ 1-й блюр) — одного блюра достаточно
         if (r2 === null || r2 < R2_REL * r1) return { est: alone, y2: -1 };
         return { est: joint(r1, r2), y2 };
@@ -651,7 +843,10 @@ export function fitProgressiveBlur(input: FitInput, deps: FitDeps): BlurFit | nu
         if (second !== null && second.start < first.start) {
             // граница 2-го ищется НИЖЕ границы 1-го
             second.start = first.start;
-            second.mid = Math.max(second.mid, second.start);
+            second.mid =
+                second.linearity === 'linear'
+                    ? (second.start + second.end) / 2
+                    : Math.max(second.mid, second.start);
         }
         return { first, second };
     };
@@ -689,19 +884,27 @@ export function fitProgressiveBlur(input: FitInput, deps: FitDeps): BlurFit | nu
         }
     }
 
+    /** Прозрачность точки в результат: 0..1, два знака; у 0 и 1 — без шума уровня. */
+    const alphaOut = (x: number): number => {
+        const a = clamp01(x);
+        return Math.abs(a) < ALPHA_SNAP ? 0 : Math.abs(1 - a) < ALPHA_SNAP ? 1 : round2(a);
+    };
     const toLayer = (r: RampFit, radius: number): BlurFitLayer => {
-        const skew = Math.abs(r.skew) <= LINEAR_SKEW ? 0 : r.skew;
+        const start = round1(clampRange(r.start));
+        const mid = round1(clampRange(r.mid));
+        const end = round1(clampRange(r.end));
+        const alphas = r.alphas.map(alphaOut);
         return {
-            start: round1(clampRange(r.start)),
-            mid: round1(clampRange(r.mid)),
-            end: round1(clampRange(r.end)),
-            linearity:
-                Math.abs(r.skew) <= LINEAR_SKEW
-                    ? 'linear'
-                    : r.skew > 0
-                      ? 'ease-in'
-                      : 'ease-out',
-            skew: round2(skew),
+            start,
+            mid,
+            end,
+            points: [
+                { pos: start, alpha: alphas[0] },
+                { pos: mid, alpha: alphas[1] },
+                { pos: end, alpha: alphas[2] },
+            ],
+            linearity: r.linearity,
+            skew: r.linearity === 'linear' ? 0 : round2(r.skew),
             radius: Math.round(Math.max(0, radius / scale) * 2) / 2,
         };
     };
@@ -738,10 +941,11 @@ export function fitProgressiveBlur(input: FitInput, deps: FitDeps): BlurFit | nu
         clamp01((1 - unexplained) * (0.6 + (0.4 * zoneOk) / Math.max(1, zoneRows)))
     );
 
-    const parts = layers.map(
-        (l, i) =>
-            `${i + 1}-й блюр: граница ${l.start}% · половина ${l.mid}% · полный ${l.end}% · ${LINEARITY_LABEL[l.linearity]} · радиус ${l.radius}px`
-    );
+    const parts = layers.map((l, i) => {
+        const pts = l.points ?? [];
+        const at = (k: number): string => `${pts[k]?.pos ?? 0}% (α ${pts[k]?.alpha ?? 0})`;
+        return `${i + 1}-й блюр: граница ${at(0)} · середина ${at(1)} · полный ${at(2)} · ${LINEARITY_LABEL[l.linearity]} · радиус ${l.radius}px`;
+    });
     return {
         angle: round1(input.angle),
         layers,
@@ -882,7 +1086,10 @@ export async function computeBlurFit(
     const fw = Math.max(1, Math.round(Math.abs(W * Math.cos(a)) + Math.abs(H * Math.sin(a))));
     const fh = Math.max(1, Math.round(Math.abs(W * Math.sin(a)) + Math.abs(H * Math.cos(a))));
     const rMax = FIT_RADII[FIT_RADII.length - 1];
-    // support гауссова blur(R) ≈ 3σ, σ = R/2: борт clamp-to-edge ≥ 1.5·R
+    // борт clamp-to-edge под размытие: CSS blur(R) — гауссиан с σ ≈ R (замер по
+    // канвасу Chromium: σ ≈ 1.05–1.1·R); support ≈ 3σ. 1.5·R_max покрывает его
+    // целиком для R ≤ 21 px, у крупных кандидатов хвост попадает только на
+    // концы рамки — яркость читается без альфы, цвет там остаётся корректным
     const pad = Math.ceil(rMax * 1.5) + 3;
     const sharpPad = edgeStretch(sharpCanvas, pad) ?? sharpCanvas;
     const refPad = edgeStretch(refAligned, pad) ?? refAligned;

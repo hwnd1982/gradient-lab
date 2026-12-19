@@ -1,108 +1,156 @@
-import { fadeMask } from '../schema';
+import { fadeMask, uid } from '../schema';
 import { alphaAt } from './blurEdges';
-import type { BlurLayer, Gradient, LinearGradient } from '../types';
-
-/**
- * Зоны затухания блюра, % вдоль оси маски (0 = начало оси; при угле 180 —
- * верх блока): start — верхняя граница блюра (конец плато 0, α=0), mid —
- * половинная сила (α=0.5), end — начало плато 1 (α=1). Между ними две рампы:
- * start→mid и mid→end.
- */
-export interface FadeZones {
-    start: number;
-    mid: number;
-    end: number;
-}
+import type { BlurLayer, Gradient, LinearGradient, Stop } from '../types';
 
 function round1(n: number): number {
     return Math.round(n * 10) / 10;
 }
 
-function clamp(n: number, lo: number, hi: number): number {
-    return Math.min(hi, Math.max(lo, n));
+function round2(n: number): number {
+    return Math.round(n * 100) / 100;
 }
 
-/** Порядок зон (start ≤ mid ≤ end) и границы 0..100: двигается одна точка — соседние держат порядок. */
-export function clampZones(z: FadeZones): FadeZones {
-    const end = clamp(z.end, 0, 100);
-    const start = clamp(z.start, 0, end);
-    const mid = clamp(z.mid, start, end);
-    return { start: round1(start), mid: round1(mid), end: round1(end) };
-}
-
-/** Зоны с заменённой одной точкой (клавиша FadeZones), в порядке и внутри 0..100. */
-export function withZone(z: FadeZones, key: keyof FadeZones, value: number): FadeZones {
-    return clampZones({ ...z, [key]: value });
-}
-
-export interface MaskZones {
-    zones: FadeZones;
-    /**
-     * маска старого формата затухает «назад» (α падает вдоль своей оси):
-     * чтобы записать канонические 4 зоны и сохранить направление визуала,
-     * ось разворачивается на 180°
-     */
-    reversed: boolean;
+function clamp01(n: number): number {
+    return Math.min(1, Math.max(0, n));
 }
 
 /**
- * Зоны 4-зонного затухания из линейной маски: α сэмплируется вдоль оси
- * (0..100%), start — первый подъём над нулём, mid — первое достижение
- * половины максимума, end — первое достижение максимума. Для радиальной
- * маски и маски из одного стопа — null (стандарт к ним не приводится).
+ * Точки затухания блюра, % вдоль оси маски (0 = начало оси; при угле 180 —
+ * верх блока): кусочно-линейный профиль прозрачности α; за крайними точками
+ * α постоянна. Дефолт — стандарт «4 зоны»: три точки 0 → 0.5 → 1
+ * (defaultFadePoints); дальше число точек и их прозрачность свободные —
+ * точки добавляются, убираются, у каждой правятся позиция и α.
  */
-export function fadeZonesFromMask(mask: Gradient | null): MaskZones | null {
-    if (mask === null || mask.type !== 'linear' || mask.stops.length < 2) return null;
-    const N = 100;
-    const a: number[] = [];
-    for (let i = 0; i <= N; i++) a.push(alphaAt(mask.stops, i));
-    const reversed = a[0] > a[N];
-    if (reversed) a.reverse();
-    const peak = Math.max(...a);
-    if (peak < 0.02) return { zones: { start: 100, mid: 100, end: 100 }, reversed };
-    const eps = Math.min(0.02, peak * 0.1);
-    const firstAbove = (t: number): number => {
-        for (let i = 0; i <= N; i++) {
-            if (a[i] >= t) return i;
+export interface FadePoint {
+    /** id стопа маски — стабилен между правками (drag точки на холсте) */
+    id: string;
+    /** % вдоль оси, 0..100; порядок точек держится */
+    pos: number;
+    /** прозрачность 0..1 */
+    alpha: number;
+}
+
+/**
+ * Маска старого формата затухает «назад» (α падает вдоль своей оси):
+ * точки такой маски читаются в развёрнутой на 180° оси.
+ */
+function isReversed(mask: LinearGradient): boolean {
+    return alphaAt(mask.stops, 0) > alphaAt(mask.stops, 100);
+}
+
+/**
+ * Точки затухания линейной маски. Якоря плато точками не считаются: крайний
+ * стоп с той же α, что сосед, лишь закрепляет постоянную зону за крайними
+ * точками (маска по точкам ставит его сама). flip = false — точки в оси
+ * самой маски (холст двигает стопы по нарисованной оси), иначе «обратная»
+ * маска читается в развёрнутой на 180° оси. null — маска радиальная.
+ */
+export function fadePointsFromMask(mask: Gradient | null, flip = true): FadePoint[] | null {
+    if (mask === null || mask.type !== 'linear') return null;
+    const sorted = [...mask.stops].sort((a, c) => a.pos - c.pos);
+    if (sorted.length === 0) return null;
+    let pts: FadePoint[];
+    if (flip && isReversed(mask)) {
+        // в развёрнутой оси стопы одной позиции идут в обратном порядке — ступень не переворачивается
+        const order = new Map(sorted.map((s, i) => [s.id, i]));
+        pts = sorted
+            .map((s) => ({ id: s.id, pos: 100 - s.pos, alpha: s.alpha }))
+            .sort((a, c) => a.pos - c.pos || (order.get(c.id) ?? 0) - (order.get(a.id) ?? 0));
+    } else {
+        pts = sorted.map((s) => ({ id: s.id, pos: s.pos, alpha: s.alpha }));
+    }
+    const second = pts[1];
+    if (second !== undefined && second.pos > pts[0].pos && Math.abs(second.alpha - pts[0].alpha) < 1e-6) {
+        pts.shift();
+    }
+    const last = pts[pts.length - 1];
+    const prev = pts[pts.length - 2];
+    if (last !== undefined && prev !== undefined && last.pos > prev.pos && Math.abs(last.alpha - prev.alpha) < 1e-6) {
+        pts.pop();
+    }
+    return pts;
+}
+
+/**
+ * Маска по точкам затухания: чёрные стопы (0, α первой точки) → точки →
+ * (100, α последней точки); якоря ставятся, пока крайняя точка не на краю.
+ * id и цвет стопов предыдущей маски сохраняются (drag на холсте идёт по id).
+ */
+export function fadeMaskFromPoints(angle: number, points: FadePoint[], prev: Gradient | null = null): LinearGradient {
+    const old = new Map(prev !== null && prev.type === 'linear' ? prev.stops.map((s) => [s.id, s] as const) : []);
+    const black = (pos: number, alpha: number): Stop => ({ id: uid(), pos, color: '#000000', alpha });
+    const stops: Stop[] = [];
+    const first = points[0];
+    const last = points[points.length - 1];
+    if (first === undefined || last === undefined) {
+        return { ...fadeMask(angle, 40, 55, 70) };
+    }
+    if (first.pos > 0) stops.push(black(0, first.alpha));
+    for (const p of points) {
+        const keep = old.get(p.id);
+        stops.push(keep === undefined ? { id: p.id, pos: p.pos, color: '#000000', alpha: p.alpha } : { ...keep, pos: p.pos, alpha: p.alpha });
+    }
+    if (last.pos < 100) stops.push(black(100, last.alpha));
+    return { type: 'linear', angle, repeating: false, stops };
+}
+
+/** Записать точки в маску blur-слоя; ось — заданная, без аргумента — текущая ось слоя. */
+export function setFadePoints(layer: BlurLayer, points: FadePoint[], angle?: number): void {
+    layer.mask = fadeMaskFromPoints(angle ?? fadeAngle(layer), points, layer.mask);
+}
+
+/**
+ * Точки с заменённой позицией/прозрачностью одной из них: двигаемая точка
+ * не пересекает соседей (позиция — 0.1, внутри 0..100), прозрачность — 0..1
+ * с двумя знаками.
+ */
+export function patchFadePoint(points: FadePoint[], id: string, patch: { pos?: number; alpha?: number }): FadePoint[] {
+    const at = points.findIndex((p) => p.id === id);
+    if (at < 0) return points;
+    const lo = points[at - 1]?.pos ?? 0;
+    const hi = points[at + 1]?.pos ?? 100;
+    return points.map((p, i) => {
+        if (i !== at) return p;
+        const next = { ...p };
+        if (patch.pos !== undefined) next.pos = round1(Math.min(hi, Math.max(lo, Number.isFinite(patch.pos) ? patch.pos : lo)));
+        if (patch.alpha !== undefined) next.alpha = round2(clamp01(Number.isFinite(patch.alpha) ? patch.alpha : 0));
+        return next;
+    });
+}
+
+/**
+ * Вставить точку в середину самого длинного отрезка: α интерполируется,
+ * визуал не меняется. Единственная точка получает вторую на свободном краю
+ * с той же α.
+ */
+export function insertFadePoint(points: FadePoint[]): FadePoint[] {
+    if (points.length < 2) {
+        const p = points[0] ?? { id: uid(), pos: 0, alpha: 1 };
+        const edge: FadePoint = { id: uid(), pos: p.pos >= 50 ? 0 : 100, alpha: p.alpha };
+        return p.pos >= 50 ? [edge, p] : [p, edge];
+    }
+    let at = 1;
+    let widest = -1;
+    for (let i = 1; i < points.length; i++) {
+        const w = points[i].pos - points[i - 1].pos;
+        if (w > widest) {
+            widest = w;
+            at = i;
         }
-        return N;
+    }
+    const a = points[at - 1];
+    const b = points[at];
+    const inserted: FadePoint = {
+        id: uid(),
+        pos: round1((a.pos + b.pos) / 2),
+        alpha: round2((a.alpha + b.alpha) / 2),
     };
-    return {
-        zones: { start: firstAbove(eps), mid: firstAbove(peak * 0.5), end: firstAbove(peak - eps) },
-        reversed,
-    };
+    return [...points.slice(0, at), inserted, ...points.slice(at)];
 }
 
-/** Маска — канонические 4 зоны: 5 чёрных стопов с α 0/0/0.5/1/1 на позициях 0/start/mid/end/100. */
-export function isFadeMask(mask: Gradient | null): mask is LinearGradient {
-    if (mask === null || mask.type !== 'linear' || mask.repeating) return false;
-    const s = [...mask.stops].sort((x, y) => x.pos - y.pos);
-    if (s.length !== 5) return false;
-    const alphas = [0, 0, 0.5, 1, 1];
-    return (
-        Math.abs(s[0].pos) < 1e-6 &&
-        Math.abs(s[4].pos - 100) < 1e-6 &&
-        s.every((stop, i) => Math.abs(stop.alpha - alphas[i]) < 1e-6)
-    );
-}
-
-/**
- * Записать зоны в маску blur-слоя: канонические 4 зоны (fadeMask); ось —
- * угол текущей маски (у старой «обратной» маски — развёрнутая на 180°,
- * чтобы визуальное направление затухания сохранилось).
- */
-/** Записать зоны и угол оси в маску blur-слоя: канонические 4 зоны (fadeMask). */
-export function setFade(layer: BlurLayer, zones: FadeZones, angle: number): void {
-    layer.mask = fadeMask(angle, zones.start, zones.mid, zones.end);
-}
-
-/**
- * Записать зоны в маску blur-слоя; ось — угол текущей маски (у старой
- * «обратной» маски развёрнутый на 180°, чтобы визуальное направление
- * затухания сохранилось).
- */
-export function applyFadeZones(layer: BlurLayer, zones: FadeZones): void {
-    setFade(layer, zones, fadeAngle(layer));
+/** Точки без одной; последнюю не убирает (маска без точек не определена). */
+export function removeFadePoint(points: FadePoint[], id: string): FadePoint[] {
+    return points.length <= 1 ? points : points.filter((p) => p.id !== id);
 }
 
 /**
@@ -113,5 +161,5 @@ export function applyFadeZones(layer: BlurLayer, zones: FadeZones): void {
 export function fadeAngle(layer: BlurLayer): number {
     const mask = layer.mask;
     if (mask === null || mask.type !== 'linear') return 180;
-    return fadeZonesFromMask(mask)?.reversed === true ? mask.angle + 180 : mask.angle;
+    return isReversed(mask) ? mask.angle + 180 : mask.angle;
 }

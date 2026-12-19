@@ -37,8 +37,9 @@ function sameAngle(a: number, b: number): boolean {
  * границами зон поперёк блока, в подписи позиция и прозрачность, Shift+drag
  * поперёк оси — прозрачность точки: инструмент распределения блюра на
  * холсте. radial (легаси) — крестовина центра, для ellipse+explicit — ромбы
- * радиусов rx/ry. Подбор по макету (analysis.blurFit) подсвечивает
- * предполагаемые точки активного слоя янтарными линиями.
+ * радиусов rx/ry. Линии уровней (пунктирные границы зон blur-маски и
+ * янтарные направляющие подбора «макет N% · α …») выключаются кнопкой
+ * «Уровни» над стейджем — при ручном подборе они мешают.
  * Хэндлы: белый fill, синяя обводка; Alt/Space делают их прозрачными для
  * указателя (приоритет блока и пана).
  */
@@ -50,6 +51,9 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
     const update = useLabStore((s) => s.update);
     const pushHistory = useLabStore((s) => s.pushHistory);
     const viewSpace = useLabStore((s) => s.viewSpace);
+    // линии уровней (пунктирные границы зон + янтарные направляющие) можно
+    // выключить — при ручном подборе они мешают; ось и точки остаются
+    const showLevels = useLabStore((s) => s.showLevels);
     const pushed = useRef(false);
     // Alt удерживается: хэндлы становятся «прозрачными» для указателя —
     // события уходят блоку под ними (drag/углы блока)
@@ -273,7 +277,7 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
                 });
             };
             const zoneLines =
-                activeTarget.kind === 'blurMask' ? (
+                showLevels && activeTarget.kind === 'blurMask' ? (
                     <g clipPath={`url(#${CLIP_ID})`}>
                         {dragStops.map((stop) => {
                             const q = at(stop.pos);
@@ -314,7 +318,10 @@ export function CanvasHandles({ stageRef }: CanvasHandlesProps) {
                     ? (fit.layers[activeTarget.layer] ?? null)
                     : null;
             const fitGuides =
-                fitLayer !== null && fitAngle !== null && sameAngle(gradient.angle, fitAngle) ? (
+                showLevels &&
+                fitLayer !== null &&
+                fitAngle !== null &&
+                sameAngle(gradient.angle, fitAngle) ? (
                     <g clipPath={`url(#${CLIP_ID})`} className="pointer-events-none">
                         {fitLayerPoints(fitLayer).map((pt, i) => {
                             const q = at(pt.pos);

@@ -23,15 +23,18 @@ function viewK(): number {
 }
 
 /**
- * Контрол зума в правом верхнем углу стейджа: Fit · 50 · 100 · 200 · 300 +
- * степпер −/+ (шаг ×1.25, диапазон 10..800%) и индикатор текущего зума
- * (клик по нему — Fit). View-only, канвы не касается.
+ * Контрол в правом верхнем углу стейджа: тумблер «Уровни» (линии уровней
+ * холста), Fit · 50 · 100 · 200 · 300 + степпер −/+ (шаг ×1.25, диапазон
+ * 10..800%) и индикатор текущего зума (клик по нему — Fit). View-only,
+ * канвы не касается (кроме видимости линий уровней).
  */
 function ZoomControl() {
     const viewZoom = useLabStore((s) => s.viewZoom);
     const viewFit = useLabStore((s) => s.viewFit);
     const setViewZoom = useLabStore((s) => s.setViewZoom);
     const zoomFit = useLabStore((s) => s.zoomFit);
+    const showLevels = useLabStore((s) => s.showLevels);
+    const setShowLevels = useLabStore((s) => s.setShowLevels);
 
     const btnCls = (active: boolean): string =>
         `cursor-pointer rounded border px-1.5 py-1 text-[11px] leading-none transition-colors ${
@@ -71,6 +74,14 @@ function ZoomControl() {
             className="absolute right-3 top-3 z-40 flex items-center gap-0.5 rounded-md border border-lab-border bg-lab-panel/90 p-1 shadow-lg backdrop-blur"
             onPointerDown={(e) => e.stopPropagation()}
         >
+            <button
+                type="button"
+                className={btnCls(showLevels)}
+                onClick={() => setShowLevels(!showLevels)}
+                title="Линии уровней на холсте: пунктирные границы зон блюра и янтарные направляющие макета. При ручном подборе мешают — выключи"
+            >
+                Уровни
+            </button>
             <button
                 type="button"
                 className={btnCls(viewFit)}

@@ -204,6 +204,12 @@ interface LabStore {
     viewSize: { w: number; h: number } | null;
     /** зажат Space: канвасные драги глохнут, drag по стейджу = пан (Figma-паттерн) */
     viewSpace: boolean;
+    /**
+     * линии уровней на холсте (пунктирные границы зон blur-маски + янтарные
+     * направляющие подбора): при ручном подборе мешают — выключаются одной
+     * кнопкой над стейджем. UI-флаг, не сериализуется.
+     */
+    showLevels: boolean;
     /** undo-стек, максимум 50 состояний */
     past: BlockState[];
     /** Основной путь правок: structuredClone -> mutator -> set. */
@@ -259,6 +265,7 @@ interface LabStore {
     setViewPan(p: { x: number; y: number }): void;
     setViewSize(v: { w: number; h: number } | null): void;
     setViewSpace(v: boolean): void;
+    setShowLevels(v: boolean): void;
     /**
      * Вписать блок (+отступ 24px) во вьюпорт и отцентровать; выше 100% не
      * зумит. Включает режим Fit (авто-пересчёт) и сбрасывает пан.
@@ -311,6 +318,7 @@ export const useLabStore = create<LabStore>()((set, get) => {
         viewPan: { x: 0, y: 0 },
         viewSize: null,
         viewSpace: false,
+        showLevels: true,
         past: [],
 
         update: (mutator, opts) => {
@@ -462,6 +470,7 @@ export const useLabStore = create<LabStore>()((set, get) => {
             syncFit();
         },
         setViewSpace: (v) => set({ viewSpace: v }),
+        setShowLevels: (v) => set({ showLevels: v }),
         // Fit: блок (+отступ 24px) вписан во вьюпорт и отцентрован; выше натурального
         // размера не зумим — 100% здесь = физпиксели референса (2x-экспорт).
         // Включает режим Fit и сбрасывает пан (пресеты/шара/старт)

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
+import { AnalysisPanel } from './components/AnalysisPanel';
 import { CodePanel } from './components/CodePanel';
 import { HeaderSession } from './components/HeaderSession';
 import { Inspector } from './components/Inspector';
@@ -1341,6 +1342,7 @@ export default function App() {
             )}
             <div className="relative flex min-h-0 min-w-0 flex-1">
                 <Stage />
+                <AnalysisPanel />
                 <Inspector />
                 {presetsOpen && <PresetDrawer onClose={() => setPresetsOpen(false)} />}
             </div>
